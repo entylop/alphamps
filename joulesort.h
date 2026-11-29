@@ -11,6 +11,10 @@ struct Tuning {
     unsigned gather_workers = 0;
     unsigned block_mib = 8;
     unsigned spill_buffer_mib = 64;
+    bool uncached_input = false;
+    bool uncached_spills = false;
+    bool uncached_output = false;
+    bool full_sync = false;
     bool stats = false;
 };
 uint64_t sort_file(const std::string& input, const std::string& output,

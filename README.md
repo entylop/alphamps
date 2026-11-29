@@ -209,6 +209,45 @@ For the full input, look for `spill_bytes=1000000000000` and
 leaf reads, leaf sorts, gathering, output writes, and the final fsync. Compare
 wall energy on the target Mac at the same memory budget and cache conditions.
 
+### Measuring disk I/O on macOS
+
+Add `--full-sync` to require a successful `F_FULLFSYNC` on the final output
+before publishing it. A failed request exits with an error. The default uses
+`fsync`. The `fsync_s` statistic times whichever operation was selected.
+
+Use `--uncached-input`, `--uncached-spills`, and `--uncached-output`
+individually or together to request `F_NOCACHE` on the selected file handles.
+The spills option covers creation, append reopens, and rereads. Each setting
+applies to handles opened by this process. Prepare cold input separately.
+
+With `--stats`, `spill_writes` counts successful spill write system calls
+and `mean_spill_write_bytes` is the total spill bytes divided by that count,
+rounded down. `spill_append_reopens` counts temporary reopens for appending
+after the descriptor budget is reached. Compare 128 ranges with 128 MiB of
+spill buffers against 512 ranges with 512 MiB to keep the per-range buffer
+near 1 MiB. Keep the leaf budget, worker count, and input fixed.
+
+On the M1 Pro, eight 10 GB runs used six workers, a 160 MiB leaf budget,
+16 MiB blocks, and `--full-sync`. Before each run, the harness wrote a fresh
+input copy with `F_NOCACHE` and verified with `mincore` that zero input pages
+were resident. Times below include process launch and exit. Each run spilled
+10 GB once, reported a successful full flush and zero append reopens, and
+passed valsort with checksum `2faf0ab746e89a8`.
+
+| Ranges | Spill buffer (MiB) | Uncached handles | Elapsed (s) | Spill writes |
+| ---: | ---: | --- | ---: | ---: |
+| 128 | 128 | None | 16.89, 16.07 | 9,602 |
+| 512 | 512 | None | 16.88, 16.31 | 9,787 |
+| 512 | 128 | None | 18.47 | 38,401 |
+| 128 | 128 | Input | 17.88 | 9,602 |
+| 128 | 128 | Spills | 14.77 | 9,602 |
+| 128 | 128 | Output | 14.83 | 9,602 |
+
+At matched per-range buffering, both range counts had similar elapsed times.
+The smaller per-range buffers quadrupled write calls. Gather time ranged from
+0.69 to 0.89 s. Each uncached mode was sampled once; repeat on the target M6
+with a wall meter before choosing an energy configuration.
+
 The active [JouleSort benchmark](https://sortbenchmark.org/) uses 10 billion
 records (1 TB). For an official measurement, follow the
 [Sort Benchmark FAQ](https://sortbenchmark.org/FAQ.html) for cold input reads,

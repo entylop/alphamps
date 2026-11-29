@@ -42,6 +42,10 @@ void usage() {
         "  --gather-threads N     Gather workers (default: inherit --threads)\n"
         "  --block-mib N          Partition and gather block size (1..256, default: 8)\n"
         "  --spill-buffer-mib N   Total partition write buffers (1..4096, default: 64)\n"
+        "  --uncached-input       Request macOS F_NOCACHE on the source file\n"
+        "  --uncached-spills      Request F_NOCACHE on spill files (reads and writes)\n"
+        "  --uncached-output      Request F_NOCACHE on the sorted output\n"
+        "  --full-sync            Require macOS F_FULLFSYNC before publishing output\n"
         "  --stats                Print phase times and spill counters\n"
         "  --count N      Benchmark element count (default: 1000000)\n"
         "  --repeats N    Benchmark repetitions, 1..100 (default: 3)\n"
@@ -71,6 +75,10 @@ Options parse(int argc, char** argv) {
             (flag == "--bits" || flag == "--signed" || flag == "--big-endian"))
             throw std::invalid_argument(flag + " is only for integer sorting");
         if (o.command == "joulesort") {
+            if (flag == "--uncached-input") { o.tuning.uncached_input = true; continue; }
+            if (flag == "--uncached-spills") { o.tuning.uncached_spills = true; continue; }
+            if (flag == "--uncached-output") { o.tuning.uncached_output = true; continue; }
+            if (flag == "--full-sync") { o.tuning.full_sync = true; continue; }
             if (flag == "--stats") { o.tuning.stats = true; continue; }
             auto parameter = [&](unsigned& value, unsigned limit) {
                 if (++i == argc) throw std::invalid_argument("missing value for " + flag);

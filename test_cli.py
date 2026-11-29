@@ -1,6 +1,7 @@
 """Independent integer and record oracles and failure-path checks (stdlib only)."""
 import pathlib
 import random
+import resource
 import subprocess
 import sys
 import tempfile
@@ -9,8 +10,8 @@ binary = str(pathlib.Path(sys.argv[1]).resolve())
 rng = random.Random(42)
 
 
-def run(*args, ok=True):
-    result = subprocess.run([binary, *map(str, args)], capture_output=True)
+def run(*args, ok=True, **kwargs):
+    result = subprocess.run([binary, *map(str, args)], capture_output=True, **kwargs)
     assert (result.returncode == 0) == ok, (args, result.stderr.decode())
     return result
 
@@ -74,11 +75,29 @@ with tempfile.TemporaryDirectory() as directory:
     raw = b"".join(records)
     source.write_bytes(raw)
     expected = b"".join(sorted(records, key=lambda record: record[:10]))
+    def limit_descriptors():
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        limited = 64 if soft == resource.RLIM_INFINITY else min(soft, 64)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (limited, hard))
+
     for budget, extra in ((1, []), (8, []), (1, ["--ranges", 129])):
+        options = {}
+        if extra:
+            options["preexec_fn"] = limit_descriptors
+            if sys.platform == "darwin":
+                extra += ["--uncached-input", "--uncached-spills", "--uncached-output", "--full-sync"]
         result = run("joulesort", "--threads", 2, "--memory-mib", budget, "--block-mib", 1,
                      "--spill-buffer-mib", 1, "--partition-threads", 2, "--gather-threads", 1,
-                     "--stats", *extra, source, output)
-        assert (b"max_partition_depth=0 " in result.stderr) == (budget == 8)
+                     "--stats", *extra, source, output, **options)
+        fields = dict(token.split("=", 1) for token in result.stderr.decode().split() if "=" in token)
+        writes = int(fields["spill_writes"])
+        assert (writes == 0) == (budget == 8)
+        assert int(fields["mean_spill_write_bytes"]) == (int(fields["spill_bytes"]) // writes if writes else 0)
+        assert (int(fields["max_partition_depth"]) == 0) == (budget == 8)
+        if extra:
+            assert int(fields["spill_append_reopens"]) > 0
+            if sys.platform == "darwin":
+                assert b"F_FULLFSYNC succeeded" in result.stderr
         assert output.read_bytes() == expected
         assert source.read_bytes() == raw
         run("joulesort", source, output, ok=False)

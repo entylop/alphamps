@@ -54,6 +54,13 @@ public:
     File& operator=(const File&) = delete;
     ~File() { if (fd_ >= 0) close(fd_); }
     int fd() const { return fd_; }
+    void configure_cache(bool uncached) const {
+#ifdef __APPLE__
+        if (uncached && fcntl(fd_, F_NOCACHE, 1) < 0) io_error("F_NOCACHE");
+#else
+        if (uncached) throw std::runtime_error("F_NOCACHE requires macOS");
+#endif
+    }
     void finish() {
         if (close(std::exchange(fd_, -1)) < 0) io_error("close file");
     }
@@ -69,17 +76,20 @@ public:
             left -= n;
         }
     }
-    void write_records(const Record* data, size_t count) const {
+    size_t write_records(const Record* data, size_t count) const {
         const auto* bytes = reinterpret_cast<const unsigned char*>(data);
         size_t left = count * sizeof(Record);
+        size_t writes = 0;
         while (left) {
             const auto n = write(fd_, bytes, left);
             if (n < 0 && errno == EINTR) continue;
             if (n < 0) io_error("write records");
             if (n == 0) throw std::runtime_error("short write");
+            ++writes;
             bytes += n;
             left -= n;
         }
+        return writes;
     }
 };
 
@@ -190,7 +200,7 @@ class Sorter {
     unsigned workers_;
     Tuning tuning_;
     size_t block_records_;
-    uint64_t spilled_ = 0;
+    uint64_t spilled_ = 0, spill_writes_ = 0, append_reopens_ = 0;
     unsigned depth_ = 0;
     double partition_s_ = 0, read_s_ = 0, sort_s_ = 0, gather_s_ = 0, write_s_ = 0;
 
@@ -281,13 +291,15 @@ class Sorter {
             }
         }
 
-        void flush() {
+        void flush(bool uncached, uint64_t& writes, uint64_t& reopens) {
             if (!used) return;
             if (file) {
-                file->write_records(buffer.get(), used);
+                writes += file->write_records(buffer.get(), used);
             } else {
                 File append(open(path.c_str(), O_WRONLY | O_APPEND));
-                append.write_records(buffer.get(), used);
+                append.configure_cache(uncached);
+                ++reopens;
+                writes += append.write_records(buffer.get(), used);
                 append.finish();
             }
             used = 0;
@@ -359,6 +371,7 @@ class Sorter {
                 if (!part.count) {
                     part.path = scratch_ / std::to_string(next_part_++);
                     part.file.emplace(open(part.path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600));
+                    part.file->configure_cache(tuning_.uncached_spills);
                     if (open_spills < open_spill_limit) ++open_spills;
                     else {
                         part.file->finish();
@@ -376,7 +389,7 @@ class Sorter {
                     std::copy_n(pending.records.get() + i, n, part.buffer.get() + part.used);
                     i += n;
                     part.used += n;
-                    if (part.used == capacity) part.flush();
+                    if (part.used == capacity) part.flush(tuning_.uncached_spills, spill_writes_, append_reopens_);
                 }
             }
         };
@@ -403,7 +416,7 @@ class Sorter {
         }
         drain();
         for (auto& part : parts) {
-            part.flush();
+            part.flush(tuning_.uncached_spills, spill_writes_, append_reopens_);
             if (part.file) part.file->finish();
             part.file.reset();
             part.buffer.reset();
@@ -423,6 +436,9 @@ public:
 
     void report(double sync_s) const {
         std::cerr << "spill_bytes=" << spilled_ << " max_partition_depth=" << depth_
+                  << " spill_writes=" << spill_writes_
+                  << " mean_spill_write_bytes=" << (spill_writes_ ? spilled_ / spill_writes_ : 0)
+                  << " spill_append_reopens=" << append_reopens_
                   << " partition_s=" << partition_s_ << " leaf_read_s=" << read_s_
                   << " leaf_sort_s=" << sort_s_ << " gather_s=" << gather_s_
                   << " output_write_s=" << write_s_ << " fsync_s=" << sync_s << '\n';
@@ -460,6 +476,7 @@ public:
             for (auto& part : partitions) {
                 if (!part.count) continue;
                 File child(open(part.path.c_str(), O_RDONLY));
+                child.configure_cache(tuning_.uncached_spills);
                 // The open descriptor keeps the data until this partition is consumed.
                 std::filesystem::remove(part.path);
                 sort(child, part.count, part.common_prefix, depth + 1);
@@ -474,6 +491,11 @@ uint64_t sort_file(const std::string& input_path, const std::string& output_path
     if (std::filesystem::symlink_status(output_path).type() != std::filesystem::file_type::not_found)
         throw std::runtime_error("JouleSort output already exists");
     File input(open(input_path.c_str(), O_RDONLY | O_NONBLOCK));
+    input.configure_cache(tuning.uncached_input);
+#ifndef __APPLE__
+    if (tuning.full_sync || tuning.uncached_spills || tuning.uncached_output)
+        throw std::runtime_error("requested I/O mode requires macOS");
+#endif
     struct stat info{};
     if (fstat(input.fd(), &info) < 0) io_error("stat input");
     if (!S_ISREG(info.st_mode) || info.st_size < 0 || info.st_size % sizeof(Record))
@@ -483,14 +505,21 @@ uint64_t sort_file(const std::string& input_path, const std::string& output_path
     check_space(scratch / ".", info.st_size);
     const auto temporary = scratch / "output";
     File output(open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600));
+    output.configure_cache(tuning.uncached_output);
     Sorter sorter(scratch, output, memory_bytes, workers, tuning);
     sorter.sort(input, count, 0);
     const auto sync_start = Clock::now();
+#ifdef __APPLE__
+    if (tuning.full_sync) {
+        if (fcntl(output.fd(), F_FULLFSYNC) < 0) io_error("F_FULLFSYNC on sorted output");
+    } else
+#endif
     if (fsync(output.fd()) < 0) io_error("flush sorted output");
     const double sync_s = seconds_since(sync_start);
     output.finish();
     // Publishing with link enforces the absent-output rule even if another process races us.
     if (link(temporary.c_str(), output_path.c_str()) < 0) io_error("publish sorted output");
+    if (tuning.full_sync) std::cerr << "F_FULLFSYNC succeeded\n";
     if (tuning.stats) sorter.report(sync_s);
     return count;
 }
