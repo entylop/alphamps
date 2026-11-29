@@ -1,0 +1,151 @@
+--- a/joulesort.cpp
++++ b/joulesort.cpp
+@@ -332,4 +332,9 @@
+-        GroupedBlock current(block_records_, ranges), pending(block_records_, ranges);
+-        const unsigned classifiers = std::max(1u, tuning_.partition_workers - 1);
+-        const size_t lanes = std::min<size_t>(classifiers,
+-                                              (block_records_ + 8191) / 8192);
++        // The active and flushing buffers share the configured spill budget.
++        const size_t bank = std::max<size_t>(1, capacity / 2);
++        struct Active {
++            std::unique_ptr<Record[]> data;
++            size_t used = 0, allocated = 0, added = 0;
++        };
++        std::vector<Active> active(ranges);
++        const auto lanes = std::min<size_t>(std::max(1u, tuning_.partition_workers - 1),
++                                            (block_records_ + 8191) / 8192);
+@@ -337 +342,4 @@
+-        auto classify = [&](size_t length) {
++        size_t open_spills = 0;
++        const auto limit = spill_file_limit();
++        while (count) {
++            const auto length = std::min<uint64_t>(count, block_records_);
+@@ -342 +350 @@
+-                for (size_t i = length * w / lanes; i < length * (w + 1) / lanes; ++i)
++                for (size_t i = length*w/lanes; i < length*(w+1)/lanes; ++i)
+@@ -345 +353 @@
+-            size_t offset = 0;
++            std::vector<size_t> flush;
+@@ -346,0 +355,24 @@
++                auto& buf = active[r];
++                auto& part = parts[r];
++                buf.added = 0;
++                for (auto& row : cursors) buf.added += row[r];
++                if (!buf.added) continue;
++                if (part.path.empty()) {
++                    part.path = scratch_ / std::to_string(next_part_++);
++                    part.file.emplace(open(part.path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600));
++                    part.file->configure_cache(tuning_.uncached_spills);
++                    if (open_spills < limit) ++open_spills;
++                    else { part.file->finish(); part.file.reset(); }
++                }
++                if (buf.used + buf.added > buf.allocated) {
++                    if (buf.used) {
++                        std::swap(buf.data, part.buffer);
++                        part.used = buf.used;
++                        buf.used = 0;
++                        flush.push_back(r);
++                    }
++                    if (!buf.data || buf.added > bank)
++                        buf.data = std::make_unique_for_overwrite<Record[]>(std::max(bank, buf.added));
++                    buf.allocated = std::max(bank, buf.added);
++                }
++                size_t offset = buf.used;
+@@ -352,18 +384,22 @@
+-                current.ends[r] = offset;
+-            }
+-            intsort::parallel_for(lanes, [&](size_t w) {
+-                auto& row = cursors[w];
+-                for (size_t i = length * w / lanes; i < length * (w + 1) / lanes; ++i) {
+-                    const auto r = range_of(raw[i], prefix, ranges, two_bytes);
+-                    current.records[row[r]++] = raw[i];
+-                }
+-            });
+-        };
+-
+-        const size_t open_spill_limit = spill_file_limit();
+-        size_t open_spills = 0;
+-        auto drain = [&] {
+-            for (size_t r = 0, begin = 0; r < ranges; ++r) {
+-                size_t i = begin;
+-                begin = pending.ends[r];
+-                if (i == begin) continue;
++            }
++            std::exception_ptr writer_error;
++            auto drain = [&] {
++                try {
++                    for (auto r : flush) parts[r].flush(tuning_.uncached_spills, spill_writes_, append_reopens_);
++                } catch (...) { writer_error = std::current_exception(); }
++            };
++            auto scatter = [&] {
++                intsort::parallel_for(lanes, [&](size_t w) {
++                    auto& row = cursors[w];
++                    for (size_t i = length*w/lanes; i < length*(w+1)/lanes; ++i) {
++                        const auto r = range_of(raw[i], prefix, ranges, two_bytes);
++                        active[r].data[row[r]++] = raw[i];
++                    }
++                });
++            };
++            if (flush.empty() || tuning_.partition_workers == 1) { drain(); scatter(); }
++            else intsort::parallel_for(2, [&](size_t stage) { if (stage) drain(); else scatter(); });
++            if (writer_error) std::rethrow_exception(writer_error);
++            for (size_t r = 0; r < ranges; ++r) {
++                auto& buf = active[r];
++                if (!buf.added) continue;
+@@ -371,12 +407 @@
+-                if (!part.count) {
+-                    part.path = scratch_ / std::to_string(next_part_++);
+-                    part.file.emplace(open(part.path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600));
+-                    part.file->configure_cache(tuning_.uncached_spills);
+-                    if (open_spills < open_spill_limit) ++open_spills;
+-                    else {
+-                        part.file->finish();
+-                        part.file.reset();
+-                    }
+-                    part.buffer = std::make_unique_for_overwrite<Record[]>(capacity);
+-                    std::memcpy(part.first.data(), pending.records[i].data(), part.first.size());
+-                }
++                if (!part.count) std::memcpy(part.first.data(), buf.data[buf.used].data(), part.first.size());
+@@ -384,31 +409,5 @@
+-                for (size_t j = i; j < begin && part.common_prefix > known; ++j)
+-                    part.observe(pending.records[j], known);
+-                part.count += begin - i;
+-                while (i < begin) {
+-                    const auto n = std::min(begin - i, capacity - part.used);
+-                    std::copy_n(pending.records.get() + i, n, part.buffer.get() + part.used);
+-                    i += n;
+-                    part.used += n;
+-                    if (part.used == capacity) part.flush(tuning_.uncached_spills, spill_writes_, append_reopens_);
+-                }
+-            }
+-        };
+-
+-        // The writer consumes the previous block in input order while the
+-        // classifier prepares the next one. Never unwind through a GCD callback.
+-        while (count) {
+-            const size_t length = std::min<uint64_t>(count, block_records_);
+-            if (tuning_.partition_workers == 1) {
+-                drain();
+-                classify(length);
+-            } else {
+-                std::exception_ptr errors[2];
+-                intsort::parallel_for(2, [&](size_t stage) {
+-                    try {
+-                        if (stage == 0) classify(length);
+-                        else drain();
+-                    } catch (...) { errors[stage] = std::current_exception(); }
+-                });
+-                for (auto& error : errors) if (error) std::rethrow_exception(error);
+-            }
+-            std::swap(current, pending);
++                for (size_t j = buf.used; j < buf.used + buf.added && part.common_prefix > known; ++j)
++                    part.observe(buf.data[j], known);
++                part.count += buf.added;
++                buf.used += buf.added;
++            }
+@@ -417 +416,4 @@
+-        drain();
++        for (size_t r = 0; r < ranges; ++r) {
++            parts[r].buffer = std::move(active[r].data);
++            parts[r].used = active[r].used;
++        }

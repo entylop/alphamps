@@ -1,0 +1,66 @@
+--- a/main.cpp
++++ b/main.cpp
+@@ -88,0 +89 @@
++            if (flag == "--retain-mib") { parameter(o.tuning.retain_mib, 65536); continue; }
+--- a/joulesort.cpp
++++ b/joulesort.cpp
+@@ -48,0 +49,2 @@
++    std::unique_ptr<Record[]> prefix_;
++    size_t prefix_offset_ = 0, prefix_size_ = 0;
+@@ -67 +69,13 @@
+-    void read_records(Record* data, size_t count) const {
++    void prepend(std::unique_ptr<Record[]> records, size_t count) {
++        prefix_ = std::move(records);
++        prefix_size_ = count;
++    }
++    void read_records(Record* data, size_t count) {
++        if (prefix_) {
++            const size_t n = std::min(count, prefix_size_ - prefix_offset_);
++            std::copy_n(prefix_.get() + prefix_offset_, n, data);
++            prefix_offset_ += n;
++            if (prefix_offset_ == prefix_size_) prefix_.reset();
++            data += n;
++            count -= n;
++        }
+@@ -208,0 +223,2 @@
++
++    size_t retain_bytes_;
+@@ -281 +297,2 @@
+-        size_t used = 0;
++        size_t used = 0, kept = 0;
++        std::unique_ptr<Record[]> retained;
+@@ -326 +343 @@
+-    void split(const File& input, uint64_t count, unsigned prefix, bool two_bytes,
++    void split(File& input, uint64_t count, unsigned prefix, bool two_bytes, size_t retain,
+@@ -330,0 +348 @@
++        const size_t retained_per_range = retain / ((two_bytes ? ranges : 95) * sizeof(Record));
+@@ -386,0 +405,8 @@
++                if (part.kept < retained_per_range && (two_bytes || (r >= 32 && r <= 126))) {
++                    if (!part.retained)
++                        part.retained = std::make_unique_for_overwrite<Record[]>(retained_per_range);
++                    const size_t n = std::min(begin - i, retained_per_range - part.kept);
++                    std::copy_n(pending.records.get() + i, n, part.retained.get() + part.kept);
++                    part.kept += n;
++                    i += n;
++                }
+@@ -432 +458,4 @@
+-          output_buffer_(std::make_unique_for_overwrite<Record[]>(block_records_)) {
++          output_buffer_(std::make_unique_for_overwrite<Record[]>(block_records_)),
++          retain_bytes_(tuning.retain_mib * mib) {
++        if (retain_bytes_ >= memory_bytes)
++            throw std::invalid_argument("--retain-mib must be smaller than --memory-mib");
+@@ -462,0 +492,4 @@
++            const size_t retain = depth == 0 ? retain_bytes_ : 0;
++            if (retain)
++                leaf_records_ = (leaf_records_ * (sizeof(Record) + sizeof(Entry)) - retain) /
++                                (sizeof(Record) + sizeof(Entry));
+@@ -471 +504 @@
+-            split(input, count, prefix, two_bytes, partitions);
++            split(input, count, prefix, two_bytes, retain, partitions);
+@@ -478,0 +512,2 @@
++                spilled_ -= part.kept * sizeof(Record);
++                child.prepend(std::move(part.retained), part.kept);
+--- a/joulesort.h
++++ b/joulesort.h
+@@ -17,0 +18 @@
++    unsigned retain_mib = 0;

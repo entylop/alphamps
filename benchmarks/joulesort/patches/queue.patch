@@ -1,0 +1,97 @@
+--- a/joulesort.cpp
++++ b/joulesort.cpp
+@@ -0,0 +1,3 @@
++#include <future>
++#include <condition_variable>
++#include <mutex>
+@@ -332 +335,3 @@
+-        GroupedBlock current(block_records_, ranges), pending(block_records_, ranges);
++        std::vector<GroupedBlock> ring;
++        const size_t slots = tuning_.partition_workers > 1 ? 3 : 1;
++        for (size_t i = 0; i < slots; ++i) ring.emplace_back(block_records_, ranges);
+@@ -337 +342 @@
+-        auto classify = [&](size_t length) {
++        auto classify = [&](GroupedBlock& current, size_t length) {
+@@ -365 +370 @@
+-        auto drain = [&] {
++        auto drain = [&](const GroupedBlock& pending) {
+@@ -397,21 +402,58 @@
+-        // The writer consumes the previous block in input order while the
+-        // classifier prepares the next one. Never unwind through a GCD callback.
+-        while (count) {
+-            const size_t length = std::min<uint64_t>(count, block_records_);
+-            if (tuning_.partition_workers == 1) {
+-                drain();
+-                classify(length);
+-            } else {
+-                std::exception_ptr errors[2];
+-                intsort::parallel_for(2, [&](size_t stage) {
+-                    try {
+-                        if (stage == 0) classify(length);
+-                        else drain();
+-                    } catch (...) { errors[stage] = std::current_exception(); }
+-                });
+-                for (auto& error : errors) if (error) std::rethrow_exception(error);
+-            }
+-            std::swap(current, pending);
+-            count -= length;
+-        }
+-        drain();
++        if (slots == 1) {
++            while (count) {
++                const size_t length = std::min<uint64_t>(count, block_records_);
++                classify(ring[0], length);
++                drain(ring[0]);
++                count -= length;
++            }
++        } else {
++            std::mutex mutex;
++            std::condition_variable changed;
++            size_t produced = 0, consumed = 0;
++            bool done = false, failed = false;
++            auto writer = std::async(std::launch::async, [&] {
++                try {
++                    std::unique_lock lock(mutex);
++                    for (;;) {
++                        changed.wait(lock, [&] { return consumed < produced || done; });
++                        if (consumed == produced) break;
++                        const size_t slot = consumed % slots;
++                        lock.unlock();
++                        drain(ring[slot]);
++                        lock.lock();
++                        ++consumed;
++                        changed.notify_one();
++                    }
++                } catch (...) {
++                    std::lock_guard lock(mutex);
++                    failed = true;
++                    changed.notify_one();
++                    throw;
++                }
++            });
++            auto finish = [&] {
++                std::lock_guard lock(mutex);
++                done = true;
++                changed.notify_one();
++            };
++            try {
++                while (count) {
++                    std::unique_lock lock(mutex);
++                    changed.wait(lock, [&] { return produced - consumed < slots || failed; });
++                    if (failed) break;
++                    const size_t slot = produced % slots;
++                    lock.unlock();
++                    const size_t length = std::min<uint64_t>(count, block_records_);
++                    classify(ring[slot], length);
++                    lock.lock();
++                    ++produced;
++                    changed.notify_one();
++                    count -= length;
++                }
++            } catch (...) {
++                finish();
++                throw;
++            }
++            finish();
++            writer.get();
++        }

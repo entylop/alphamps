@@ -1,0 +1,57 @@
+--- a/joulesort.cpp
++++ b/joulesort.cpp
+@@ -0,0 +1 @@
++#include <future>
+@@ -221 +222,5 @@
+-        start = Clock::now();
++        sort_loaded(records.get(), count, prefix);
++    }
++
++    void sort_loaded(const Record* records, size_t count, unsigned prefix) {
++        auto start = Clock::now();
+@@ -476 +481,16 @@
+-            for (auto& part : partitions) {
++            auto open_part = [&](const Partition& part) {
++                auto file = std::make_unique<File>(open(part.path.c_str(), O_RDONLY));
++                file->configure_cache(tuning_.uncached_spills);
++                std::filesystem::remove(part.path);
++                return file;
++            };
++            auto load = [&](const Partition& part) {
++                auto file = open_part(part);
++                auto data = std::make_unique_for_overwrite<Record[]>(part.count);
++                file->read_records(data.get(), part.count);
++                file->finish();
++                return data;
++            };
++            std::future<std::unique_ptr<Record[]>> prefetch;
++            for (size_t i = 0; i < partitions.size(); ++i) {
++                const auto& part = partitions[i];
+@@ -478,5 +498,22 @@
+-                File child(open(part.path.c_str(), O_RDONLY));
+-                child.configure_cache(tuning_.uncached_spills);
+-                // The open descriptor keeps the data until this partition is consumed.
+-                std::filesystem::remove(part.path);
+-                sort(child, part.count, part.common_prefix, depth + 1);
++                if (part.common_prefix == Key{}.size() || part.count > leaf_records_) {
++                    auto child = open_part(part);
++                    sort(*child, part.count, part.common_prefix, depth + 1);
++                    continue;
++                }
++                auto start = Clock::now();
++                auto records = prefetch.valid() ? prefetch.get() : load(part);
++                read_s_ += seconds_since(start);
++                size_t j = i + 1;
++                while (j < partitions.size() && !partitions[j].count) ++j;
++                if (workers_ > 1 && j < partitions.size()) {
++                    const auto& next = partitions[j];
++                    const auto slack = (leaf_records_ - part.count) *
++                                       (sizeof(Record) + sizeof(Entry));
++                    if (next.count <= leaf_records_ && next.common_prefix < Key{}.size() &&
++                        next.count <= slack / sizeof(Record)) {
++                        prefetch = std::async(std::launch::async, [&load, &partitions, j] {
++                            return load(partitions[j]);
++                        });
++                    }
++                }
++                sort_loaded(records.get(), part.count, part.common_prefix);

@@ -163,17 +163,74 @@ parallel. Per-worker histograms assign disjoint slices in input order.
 ### Apple M1 Pro — tested configuration for 10 GB
 
 On the 16 GB M1 Pro with six performance cores, use six workers, automatic
-ranges, and a 64 MiB leaf budget for the 100-million-record sample. This
-configuration finished in one spill pass in both measured runs.
+ranges, a 256 MiB leaf budget, 8 MiB blocks, and 128 MiB of spill buffers for
+the 100-million-record sample. Leave file caching enabled. Across three
+confirmation runs per configuration, median external time fell from 14.44 s
+with the earlier 64 MiB leaf and spill budgets to 12.73 s. Spill writes fell
+from 32,443 to 19,115. The tuned runs took 12.29–13.95 s.
+
+The two parameter sweeps comprised 24 runs. Every run began with zero resident
+input pages, requested a full output flush, spilled 10 GB once, and passed
+valsort with the input checksum. Elapsed times exclude input preparation and
+validation. Wall energy was not measured.
 
 ```sh
 make -B CPU=native intsort
-./intsort joulesort --threads 6 --memory-mib 64 --stats \
+./intsort joulesort --threads 6 --memory-mib 256 --block-mib 8 \
+  --spill-buffer-mib 128 --full-sync --stats \
   joule-100m-input.dat joule-100m-sorted.dat
 ```
 
 Run the command where the input file lives, or supply its full path. Choose a
 fresh output filename for each run.
+
+#### M1 Pro implementation experiments
+
+Using the configuration above, four balanced rounds compared the production
+sorter with three independent prototypes. Each column reports a median over
+four runs. RSS is peak resident memory of the sorter process.
+
+| Implementation | End-to-end time | Peak RSS | Spill writes |
+| --- | ---: | ---: | ---: |
+| Production sorter | 13.50 s | 431 MiB | 19,115 |
+| Scatter directly into partition write buffers | 15.00 s | 495 MiB | 50,262 |
+| Three-block queue with an ordered writer | 15.21 s | 439 MiB | 19,115 |
+| Read the next leaf while sorting the current leaf | 14.95 s | 643 MiB | 19,115 |
+
+Prefetch reduced foreground leaf-read waits from 2.43 s to 0.05 s. Median
+output-write time rose from 2.45 s to 5.18 s. In a separate write-size check,
+direct scatter with 288 MiB of spill buffers averaged 529 kB per write and took
+13.05 and 16.06 s. The production sorter averaged 523 kB per write and took
+13.59 and 13.45 s. All 20 cold-input runs completed a full flush and passed
+valsort. The production implementation had the lowest median elapsed time.
+
+The [benchmark harness, prototype patches, and M6 instructions](benchmarks/joulesort/README.md) reproduce these comparisons and the literature experiments below.
+
+#### Techniques from the external sorting literature
+
+Three prototypes were compared independently on the 10 GB M1 Pro input with
+six workers. Each series alternated four control and four prototype runs in
+balanced order. The table gives median external times. Every run started with
+zero resident input pages, completed one spill pass and a full output flush,
+and passed valsort with the input checksum.
+
+| Technique | Control | Prototype | Observation |
+| --- | ---: | ---: | --- |
+| Retain part of each key range in RAM | 15.24 s | 15.02 s | Temporary writes fell from 10.00 GB to 8.12 GB. Each version won two pairs. |
+| Two concurrent sorters writing to disjoint output offsets | 17.64 s | 20.53 s | All 95 first-byte ranges qualified. Concurrent output was slower in every pair. |
+| Up to four concurrent 512 KiB reads for input and spill rereads | 14.90 s | 19.26 s | Median leaf read time rose from 2.57 s to 5.26 s. |
+
+The first prototype adapted the last-run optimization to range partitions,
+retaining complete records in input order. Both versions had a 2 GiB configured
+budget. The prototype reserved 1,792 MiB of it for resident records. The other
+two series used the 256 MiB leaf budget. The concurrent output method follows
+ELSAR's use of one output descriptor per worker and predetermined range offsets.
+The read experiment adapted AMR5's reported input request size and concurrency
+to buffered positioned reads on macOS. The published AMR5 used direct I/O and
+two striped SSDs. Wall energy was unmeasured in these local comparisons.
+[Run generation and memory management](https://sigmodrecord.org/?download_id=7499&smd_process_download=1),
+[ELSAR (2022)](https://sortbenchmark.org/ELSAR2022.pdf),
+[AMR5 (2023)](https://sortbenchmark.org/AMR5Sort2023.pdf).
 
 ### Apple M6 — proposed configuration for 1 TB
 

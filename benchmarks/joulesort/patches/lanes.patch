@@ -1,0 +1,67 @@
+--- a/main.cpp
++++ b/main.cpp
+@@ -88,0 +89 @@
++            if (flag == "--leaf-lanes") { parameter(o.tuning.leaf_lanes, 256); continue; }
+--- a/joulesort.cpp
++++ b/joulesort.cpp
+@@ -204,0 +205,2 @@
++    size_t parallel_ranges_ = 0;
++    double parallel_leaf_s_ = 0;
+@@ -438,0 +441 @@
++                  << " parallel_leaf_ranges=" << parallel_ranges_ << " parallel_leaf_s=" << parallel_leaf_s_
+@@ -444,0 +448,49 @@
++    }
++
++    bool sort_leaf_ranges(std::vector<Partition>& parts) {
++        const auto lanes = std::min(workers_, tuning_.leaf_lanes);
++        if (lanes < 2) return false;
++        std::vector<off_t> offsets(parts.size());
++        uint64_t bytes = 0;
++        for (size_t i = 0; i < parts.size(); ++i) {
++            if (parts[i].count > leaf_records_ / lanes) return false;
++            offsets[i] = static_cast<off_t>(bytes);
++            bytes += parts[i].count * sizeof(Record);
++        }
++        auto start = Clock::now();
++        std::atomic<size_t> next{0};
++        std::vector<std::exception_ptr> failures(lanes);
++        std::vector<std::array<double, 4>> times(lanes);
++        intsort::parallel_for(lanes, [&](size_t lane) {
++            try {
++                File destination(open((scratch_ / "output").c_str(), O_WRONLY));
++                destination.configure_cache(tuning_.uncached_output);
++                auto settings = tuning_;
++                settings.gather_workers = std::max(1u, settings.gather_workers / lanes);
++                settings.leaf_lanes = 1;
++                Sorter local(scratch_, destination, (leaf_records_ / lanes) *
++                             (sizeof(Record) + sizeof(Entry)), workers_ / lanes, settings);
++                for (size_t i = next++; i < parts.size(); i = next++) {
++                    const auto& part = parts[i];
++                    if (!part.count) continue;
++                    if (lseek(destination.fd(), offsets[i], SEEK_SET) < 0)
++                        io_error("seek to sorted output range");
++                    File child(open(part.path.c_str(), O_RDONLY));
++                    child.configure_cache(tuning_.uncached_spills);
++                    std::filesystem::remove(part.path);
++                    local.sort(child, part.count, part.common_prefix, 1);
++                }
++                destination.finish();
++                times[lane] = {local.read_s_, local.sort_s_, local.gather_s_, local.write_s_};
++            } catch (...) { failures[lane] = std::current_exception(); }
++        });
++        for (auto error : failures) if (error) std::rethrow_exception(error);
++        for (const auto& t : times) {
++            read_s_ += t[0];
++            sort_s_ += t[1];
++            gather_s_ += t[2];
++            write_s_ += t[3];
++        }
++        parallel_leaf_s_ += seconds_since(start);
++        for (const auto& part : parts) parallel_ranges_ += part.count != 0;
++        return true;
+@@ -475,0 +528 @@
++            if (!depth && sort_leaf_ranges(partitions)) return;
+--- a/joulesort.h
++++ b/joulesort.h
+@@ -17,0 +18 @@
++    unsigned leaf_lanes = 1;

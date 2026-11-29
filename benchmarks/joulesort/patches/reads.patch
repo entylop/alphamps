@@ -1,0 +1,44 @@
+--- a/main.cpp
++++ b/main.cpp
+@@ -88,0 +89 @@
++            if (flag == "--read-lanes") { parameter(o.tuning.read_lanes, 4); continue; }
+--- a/joulesort.cpp
++++ b/joulesort.cpp
+@@ -48,0 +49,2 @@
++    unsigned read_workers_ = 1;
++    mutable off_t read_offset_ = 0;
+@@ -66,0 +69 @@
++    void set_read_workers(unsigned n) { read_workers_ = n; }
+@@ -67,0 +71,22 @@
++        // Four requests in flight matches the AMR5 input queue depth.
++        if (read_workers_ > 1) {
++            constexpr size_t chunk = 512 * 1024;
++            const size_t bytes = count * sizeof(Record);
++            const size_t chunks = (bytes + chunk - 1) / chunk;
++            const size_t lanes = std::min<size_t>(chunks, read_workers_);
++            std::array<int, 4> errors{};
++            intsort::parallel_for(lanes, [&](size_t w) {
++                size_t pos = (chunks * w / lanes) * chunk;
++                const size_t end = std::min(bytes, (chunks * (w+1) / lanes) * chunk);
++                while (pos < end) {
++                    const auto n = pread(fd_, reinterpret_cast<unsigned char*>(data) + pos,
++                                         std::min(chunk, end - pos), read_offset_ + pos);
++                    if (n < 0 && errno == EINTR) continue;
++                    if (n <= 0) { errors[w] = n == 0 ? EIO : errno; return; }
++                    pos += n;
++                }
++            });
++            for (int err : errors) if (err) throw std::system_error(err, std::generic_category(), "pread");
++            read_offset_ += bytes;
++            return;
++        }
+@@ -478,0 +504 @@
++                child.set_read_workers(std::min(workers_, tuning_.read_lanes));
+@@ -494,0 +521,3 @@
++    const unsigned workers_available = workers ? workers : intsort::default_workers();
++    input.set_read_workers(std::min(tuning.read_lanes, std::max(1u,
++        (tuning.partition_workers ? tuning.partition_workers : workers_available) - 1)));
+--- a/joulesort.h
++++ b/joulesort.h
+@@ -17,0 +18 @@
++    unsigned read_lanes = 1;
