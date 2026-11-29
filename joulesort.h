@@ -1,0 +1,18 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+namespace joulesort {
+struct Tuning {
+    unsigned ranges = 0;            // Automatic first-pass fanout.
+    unsigned partition_workers = 0; // Inherit the sort worker limit.
+    unsigned gather_workers = 0;
+    unsigned block_mib = 8;
+    unsigned spill_buffer_mib = 64;
+    bool stats = false;
+};
+uint64_t sort_file(const std::string& input, const std::string& output,
+                   size_t memory_bytes, unsigned workers, const Tuning& tuning = {});
+}

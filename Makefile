@@ -2,14 +2,15 @@ CXX := clang++
 CPPFLAGS := -I.
 CXXFLAGS := -O3 -std=c++20 -Wall -Wextra -Wpedantic -pthread
 ifeq ($(shell uname -m),arm64)
-CXXFLAGS += -mcpu=apple-m3
+CPU ?= native
+CXXFLAGS += -mcpu=$(CPU)
 endif
 
 .PHONY: all test bench sanitize clean
 all: intsort
 
-intsort: main.cpp radix_sort.h
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) main.cpp -o $@
+intsort: main.cpp joulesort.cpp joulesort.h radix_sort.h
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) main.cpp joulesort.cpp -o $@
 
 sort_tests: tests.cpp radix_sort.h
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests.cpp -o $@

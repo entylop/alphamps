@@ -1,4 +1,5 @@
 #include "radix_sort.h"
+#include "joulesort.h"
 
 #include <charconv>
 #include <chrono>
@@ -17,8 +18,9 @@ using Clock = std::chrono::steady_clock;
 
 struct Options {
     std::string command;
+    joulesort::Tuning tuning;
     unsigned bits = 64, threads = 0, repeats = 3;
-    size_t count = 1000000;
+    size_t count = 1000000, memory_mib = 1024;
     bool signed_values = false, big_endian = false;
     std::vector<std::string> files;
 };
@@ -26,12 +28,21 @@ struct Options {
 void usage() {
     std::cout << "Usage:\n"
         "  intsort sort [options] INPUT OUTPUT\n"
+        "  intsort joulesort [--threads N] [--memory-mib N] INPUT OUTPUT\n"
         "  intsort bench [options]\n\n"
         "Sort raw fixed-width integers in ascending numeric order.\n"
         "  --bits N       Integer width: 8, 16, 32, 64 (default: 64)\n"
         "  --signed       Interpret two's-complement signed integers\n"
         "  --big-endian   Read/write big-endian files (sort only; default: little-endian)\n"
         "  --threads N    Worker limit, 1..256 (default: performance-core count)\n"
+        "  --memory-mib N JouleSort leaf memory in MiB (default: 1024)\n"
+        "  JouleSort tuning options:\n"
+        "  --ranges N             First-pass two-byte ranges (1..4096, default: auto)\n"
+        "  --partition-threads N  Partition workers including writer (default: inherit --threads)\n"
+        "  --gather-threads N     Gather workers (default: inherit --threads)\n"
+        "  --block-mib N          Partition and gather block size (1..256, default: 8)\n"
+        "  --spill-buffer-mib N   Total partition write buffers (1..4096, default: 64)\n"
+        "  --stats                Print phase times and spill counters\n"
         "  --count N      Benchmark element count (default: 1000000)\n"
         "  --repeats N    Benchmark repetitions, 1..100 (default: 3)\n"
         "  --             End options (for filenames beginning with '-')\n";
@@ -47,21 +58,42 @@ size_t number(std::string_view s, const std::string& flag) {
 
 Options parse(int argc, char** argv) {
     Options o;
-    if (argc < 2) throw std::invalid_argument("expected 'sort' or 'bench'; use --help");
+    if (argc < 2) throw std::invalid_argument("expected 'sort', 'bench', or 'joulesort'; use --help");
     o.command = argv[1];
-    if (o.command != "sort" && o.command != "bench")
-        throw std::invalid_argument("expected 'sort' or 'bench'");
+    if (o.command != "sort" && o.command != "bench" && o.command != "joulesort")
+        throw std::invalid_argument("expected 'sort', 'bench', or 'joulesort'");
     bool positional = false;
     for (int i = 2; i < argc; ++i) {
         const std::string flag = argv[i];
         if (positional) { o.files.push_back(flag); continue; }
         if (flag == "--") { positional = true; continue; }
+        if (o.command == "joulesort" &&
+            (flag == "--bits" || flag == "--signed" || flag == "--big-endian"))
+            throw std::invalid_argument(flag + " is only for integer sorting");
+        if (o.command == "joulesort") {
+            if (flag == "--stats") { o.tuning.stats = true; continue; }
+            auto parameter = [&](unsigned& value, unsigned limit) {
+                if (++i == argc) throw std::invalid_argument("missing value for " + flag);
+                const size_t n = number(argv[i], flag);
+                if (n > limit) throw std::invalid_argument(flag + " exceeds " + std::to_string(limit));
+                value = static_cast<unsigned>(n);
+            };
+            if (flag == "--ranges") { parameter(o.tuning.ranges, 4096); continue; }
+            if (flag == "--partition-threads") { parameter(o.tuning.partition_workers, 256); continue; }
+            if (flag == "--gather-threads") { parameter(o.tuning.gather_workers, 256); continue; }
+            if (flag == "--block-mib") { parameter(o.tuning.block_mib, 256); continue; }
+            if (flag == "--spill-buffer-mib") { parameter(o.tuning.spill_buffer_mib, 4096); continue; }
+        }
         if (flag == "--signed") { o.signed_values = true; continue; }
         if (flag == "--big-endian") { o.big_endian = true; continue; }
-        if (flag == "--bits" || flag == "--threads" || flag == "--count" || flag == "--repeats") {
+        if (flag == "--bits" || flag == "--threads" || flag == "--count" || flag == "--repeats" || flag == "--memory-mib") {
             if (++i == argc) throw std::invalid_argument("missing value for " + flag);
             const size_t n = number(argv[i], flag);
-            if (flag == "--bits") {
+            if (flag == "--memory-mib") {
+                if (o.command != "joulesort" || n > SIZE_MAX / (1024 * 1024))
+                    throw std::invalid_argument("--memory-mib requires a valid JouleSort memory size");
+                o.memory_mib = n;
+            } else if (flag == "--bits") {
                 if (n != 8 && n != 16 && n != 32 && n != 64)
                     throw std::invalid_argument("--bits must be 8, 16, 32, or 64");
                 o.bits = static_cast<unsigned>(n);
@@ -80,8 +112,8 @@ Options parse(int argc, char** argv) {
             throw std::invalid_argument("unknown option: " + flag);
         } else o.files.push_back(flag);
     }
-    if (o.command == "sort" && o.files.size() != 2)
-        throw std::invalid_argument("sort requires INPUT and OUTPUT paths");
+    if (o.command != "bench" && o.files.size() != 2)
+        throw std::invalid_argument(o.command + " requires INPUT and OUTPUT paths");
     if (o.command == "bench" && (!o.files.empty() || o.big_endian))
         throw std::invalid_argument("bench takes no file paths or --big-endian option");
     return o;
@@ -208,6 +240,14 @@ int main(int argc, char** argv) {
     }
     try {
         const auto o = parse(argc, argv);
+        if (o.command == "joulesort") {
+            const auto start = Clock::now();
+            const auto count = joulesort::sort_file(o.files[0], o.files[1],
+                                                   o.memory_mib * 1024 * 1024, o.threads, o.tuning);
+            std::cerr << "Sorted " << count << " records in " << std::fixed
+                      << std::setprecision(3) << elapsed(start) << " s (including file I/O)\n";
+            return 0;
+        }
         switch (o.bits) {
             case 8: run<uint8_t>(o); break;
             case 16: run<uint16_t>(o); break;

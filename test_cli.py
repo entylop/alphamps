@@ -1,4 +1,4 @@
-"""Independent integer/file-format oracle and failure-path checks (stdlib only)."""
+"""Independent integer and record oracles and failure-path checks (stdlib only)."""
 import pathlib
 import random
 import subprocess
@@ -57,4 +57,44 @@ with tempfile.TemporaryDirectory() as directory:
         run(*args, ok=False)
     run("--help")
     run("bench", "--count", 1001, "--bits", 32, "--signed", "--repeats", 1)
+
+with tempfile.TemporaryDirectory() as directory:
+    root = pathlib.Path(directory)
+    source, output = root / "input", root / "output"
+    # Fill every first-byte bucket, force a recursive spill through a shared
+    # prefix, and include an oversized bucket whose keys are all identical.
+    keys = [bytes([i]) + rng.randbytes(9) for i in range(256) for _ in range(40)]
+    keys += [b"common!!" + rng.randbytes(2) for _ in range(15_000)]
+    keys += [b"duplicate!"] * 10_000
+    # Exercise tie restoration after a radix scatter mixes two large groups.
+    keys += [b"duplicate?"] * 1024
+    rng.shuffle(keys)
+    records = [key + i.to_bytes(8, "big") + rng.randbytes(82)
+               for i, key in enumerate(keys)]
+    raw = b"".join(records)
+    source.write_bytes(raw)
+    expected = b"".join(sorted(records, key=lambda record: record[:10]))
+    for budget, extra in ((1, []), (8, []), (1, ["--ranges", 129])):
+        result = run("joulesort", "--threads", 2, "--memory-mib", budget, "--block-mib", 1,
+                     "--spill-buffer-mib", 1, "--partition-threads", 2, "--gather-threads", 1,
+                     "--stats", *extra, source, output)
+        assert (b"max_partition_depth=0 " in result.stderr) == (budget == 8)
+        assert output.read_bytes() == expected
+        assert source.read_bytes() == raw
+        run("joulesort", source, output, ok=False)
+        assert output.read_bytes() == expected
+        output.unlink()
+    run("joulesort", source, source, ok=False)
+    assert source.read_bytes() == raw
+    source.write_bytes(b"partial")
+    run("joulesort", source, output, ok=False)
+    assert not output.exists()
+    run("joulesort", "--memory-mib", 0, source, output, ok=False)
+    run("joulesort", "--bits", 64, source, output, ok=False)
+    source.write_bytes(b"")
+    run("joulesort", source, root / "missing" / "output", ok=False)
+    run("joulesort", source, output)
+    assert output.read_bytes() == b""
+    assert not list(root.glob(".joulesort.*")), "JouleSort scratch leaked"
+
 print("All CLI tests passed.")

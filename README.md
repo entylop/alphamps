@@ -1,4 +1,4 @@
-# M3 Max integer sorter
+# Sorting on Apple Silicon
 
 A small C++20 program that sorts raw **8-, 16-, 32-, or 64-bit integers** in
 ascending numeric order. Defaults: unsigned 64-bit integers, little-endian files.
@@ -8,7 +8,7 @@ files have no header, separators, or padding.
 ## Build and run
 
 Requires macOS, Apple Command Line Tools (`xcode-select --install`), and `make`.
-The default ARM build targets the Apple M3 CPU; no third-party libraries are needed.
+The default ARM build targets the host CPU and uses no third-party libraries.
 
 ```sh
 make
@@ -62,13 +62,12 @@ atomic visibility, not a power-loss durability guarantee.
   burst per radix bucket for the initial partition or full-array LSD passes;
   cache-local bucket passes use direct stores. Chunks write disjoint output
   slices without atomic value operations. Inputs below 128 integers use `std::sort`.
-- `-O3 -mcpu=apple-m3` lets Apple Clang tune generated code for the target CPU.
+- `-O3 -mcpu=native` lets Apple Clang tune generated code for the target CPU.
 
 This is a CPU implementation. Its NEON and GCD choices follow Apple's guidance on
 [tuning CPU performance for Apple silicon](https://developer.apple.com/documentation/apple-silicon/tuning-your-code-s-performance-for-apple-silicon).
-It has a scalar/sequential fallback for other CPUs; the supported build and benchmark
-target is the M3 Max. To compile for another Apple Silicon Mac, override the flags,
-for example `make clean all CXXFLAGS='-O3 -std=c++20 -Wall -Wextra -Wpedantic -pthread -mcpu=native'`.
+It has a scalar/sequential fallback for other CPUs. To target a different Apple
+CPU supported by your compiler, use e.g. `make -B CPU=apple-m3`.
 
 ## Validate and benchmark
 
@@ -124,3 +123,116 @@ order differ from the standalone CLI benchmark, so its absolute timings differ.
 These are in-memory timings against a single-threaded baseline, not file-sorting
 or universal speedup claims. The recorded 12-worker runs use the performance-core
 count as a task limit; the scheduler decides where those tasks run.
+
+## JouleSort Indy
+
+The `joulesort` command sorts a single file of 100-byte records by its first 10
+bytes in unsigned lexicographic order. It preserves all record bytes and keeps
+equal keys in input order. Use ASCII input from the official
+[gensort and valsort tools](https://www.ordinal.com/gensort.html).
+
+```sh
+make
+gensort -a -c 4000000 input.dat
+/usr/bin/time -p ./intsort joulesort --threads 8 input.dat output.dat
+valsort output.dat
+```
+
+Compare the record count and checksum reported by `valsort` with the input count
+and the checksum printed by `gensort -c`. Choose a fresh output path for each run.
+The sorter flushes the output file with `fsync` before publishing it, and the
+external time includes program startup and scratch cleanup.
+
+In-memory sorting partitions compact 16-byte key/index entries across workers.
+Workers continue partitioning large groups in place by the remaining key bytes,
+then use `std::sort` for groups of up to 256 entries. The original record index
+breaks ties and keeps equal keys in input order. The sorter gathers whole
+records into sequential output writes. If the input exceeds
+the leaf memory budget, the sorter buffers and spills disjoint key ranges into a
+private scratch directory beside the output. Only oversized ranges are
+partitioned again. Reading the ranges in key order avoids a record-by-record
+merge. Temporary files contain complete, uncompressed records.
+
+`--memory-mib` defaults to 1024 and budgets the records and indexes in one
+in-memory leaf. I/O buffers, worker state, and the OS file cache use additional
+memory. By default partitioning uses up to 64 MiB of range write buffers plus
+four 8 MiB blocks (input, two classified blocks, and the output buffer). Sorted
+leaves need one output block. Classification and an ordered writer run in
+parallel. Per-worker histograms assign disjoint slices in input order.
+
+### Apple M1 Pro — tested configuration for 10 GB
+
+On the 16 GB M1 Pro with six performance cores, use six workers, automatic
+ranges, and a 64 MiB leaf budget for the 100-million-record sample. This
+configuration finished in one spill pass in both measured runs.
+
+```sh
+make -B CPU=native intsort
+./intsort joulesort --threads 6 --memory-mib 64 --stats \
+  joule-100m-input.dat joule-100m-sorted.dat
+```
+
+Run the command where the input file lives, or supply its full path. Choose a
+fresh output filename for each run.
+
+### Apple M6 — proposed configuration for 1 TB
+
+Build on the M6 and start with 128 ranges if it has enough free unified
+memory for a 16 GiB leaf budget. Validation of this configuration on the M6 is pending. Replace the paths with
+the mounted input and output volumes. The output file must be new.
+
+```sh
+make -B CPU=native intsort
+./intsort joulesort --memory-mib 16384 --ranges 128 --block-mib 16 \
+  --spill-buffer-mib 128 --stats /Volumes/Input/joule-1tb.dat /Volumes/Output/sorted.dat
+```
+
+The automatic worker setting uses the detected performance-core count. Use
+`--threads N` to set the base worker count, `--partition-threads N` to tune
+the partition worker budget (one slot for the writer), and `--gather-threads N` to tune output gathering. A writer can
+overlap classification. Larger blocks expose more parallelism to both phases.
+The explicit range count bins the first two ASCII key bytes into ordered ranges.
+With 128 roughly equal ranges, a 1 TB ASCII input averages about 9.1 GB of
+records and indexes per leaf. With less RAM, lower `--memory-mib` and omit
+`--ranges` to select the fanout from the input size and budget. Oversized or
+skewed ranges fall back to recursive byte partitioning.
+
+A nominal 2 TB system disk cannot hold both 1 TB files plus macOS. Put the
+input on a separate volume and leave more than 1 TB actually free on the output
+volume. Scratch lives beside the output. Consumed partitions are reclaimed as
+output grows. Recursive splitting temporarily requires additional space for
+the range being repartitioned. The sorter checks available bytes before
+starting and before each recursive spill. These checks do not reserve space.
+
+For the full input, look for `spill_bytes=1000000000000` and
+`max_partition_depth=1`. Times cover partitioning (including overlapped I/O),
+leaf reads, leaf sorts, gathering, output writes, and the final fsync. Compare
+wall energy on the target Mac at the same memory budget and cache conditions.
+
+The active [JouleSort benchmark](https://sortbenchmark.org/) uses 10 billion
+records (1 TB). For an official measurement, follow the
+[Sort Benchmark FAQ](https://sortbenchmark.org/FAQ.html) for cold input reads,
+external timing, synchronized AC wall-power sampling, and five consecutive
+runs. The example above is a reduced-size timing and correctness check.
+
+With the original comparison-sort implementation, the median external wall-clock
+times on the 4-million-record ASCII sample over
+five local runs per configuration were 0.446 s with one worker, 0.211 s with
+eight workers, and 0.450 s with eight workers and forced spilling (128 MiB).
+The input cache was left warm between runs. All 15 outputs passed `valsort` with
+checksum `1e853107b045ee` and zero duplicate keys.
+
+On the 100-million-record (10 GB) ASCII sample, the median external wall-clock
+time was 17.420 s with the original comparison sort and 16.127 s with the hybrid,
+using eight workers and a 1 GiB leaf budget. Three runs per version alternated
+execution order without clearing the file cache. The checked outputs were
+byte-for-byte identical and passed `valsort` with checksum `2faf0ab746e89a8`.
+
+On a 16 GB M1 Pro with six performance cores, the 10 GB input with a 64 MiB
+leaf budget took 22.74 and 23.18 s with the previous binary. The native build
+with automatic ranges took 13.55 and 14.70 s, using six workers in both cases.
+The final build also took 13.93 s with 128 ranges, 160 MiB of leaf memory,
+16 MiB blocks, and 128 MiB of spill buffers. All three final runs reported
+10,000,000,000 spill bytes at depth one and passed valsort with the same input
+checksum. These local comparisons used external elapsed time and an uncontrolled
+filesystem cache.
