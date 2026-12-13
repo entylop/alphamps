@@ -3,3 +3,4 @@
 /sort_tests_sanitize
 /*.dSYM/
 *.bin
+__pycache__/

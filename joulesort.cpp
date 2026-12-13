@@ -22,6 +22,37 @@ using Record = std::array<unsigned char, 100>;
 using Key = std::array<unsigned char, 10>;
 constexpr size_t io_records = 65536;
 constexpr size_t mib = 1024 * 1024;
+// F_NOCACHE transfers bypass the cache only when buffers, offsets and lengths
+// are page aligned. 4096 records is the smallest whole-record multiple of the
+// 16 KiB Apple silicon page.
+constexpr size_t io_align = 16384;
+constexpr size_t aligned_records = 4096;
+static_assert(aligned_records * sizeof(Record) % io_align == 0);
+static_assert(io_records % aligned_records == 0);
+// Consumed input is freed in 64 KiB-aligned extents.
+constexpr uint64_t hole_align = 65536;
+// Free consumed input after this many partition blocks.
+constexpr uint64_t punch_blocks = 4;
+
+size_t align_down_records(size_t count) {
+    // Buffers too small to align are only useful for tests; keep them as is.
+    return count >= aligned_records ? count - count % aligned_records : count;
+}
+size_t block_records_for(unsigned block_mib) {
+    return align_down_records(block_mib * mib / sizeof(Record));
+}
+
+struct FreeAligned {
+    void operator()(void* p) const { std::free(p); }
+};
+using Records = std::unique_ptr<Record[], FreeAligned>;
+Records allocate_records(size_t count) {
+    void* memory = nullptr;
+    if (posix_memalign(&memory, io_align, std::max<size_t>(1, count) * sizeof(Record)) != 0)
+        throw std::bad_alloc();
+    return Records(static_cast<Record*>(memory));
+}
+
 using Clock = std::chrono::steady_clock;
 double seconds_since(Clock::time_point start) {
     return std::chrono::duration<double>(Clock::now() - start).count();
@@ -63,6 +94,27 @@ public:
     }
     void finish() {
         if (close(std::exchange(fd_, -1)) < 0) io_error("close file");
+    }
+    // Deallocate already-read bytes; the file keeps its size and reads back zeros.
+    void punch_hole(uint64_t offset, uint64_t length) const {
+        if (!length) return;
+#ifdef __APPLE__
+        fpunchhole_t hole{};
+        hole.fp_offset = static_cast<off_t>(offset);
+        hole.fp_length = static_cast<off_t>(length);
+        if (fcntl(fd_, F_PUNCHHOLE, &hole) < 0)
+            io_error("F_PUNCHHOLE on consumed input (requires APFS)");
+#elif defined(__linux__)
+        if (fallocate(fd_, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                      static_cast<off_t>(offset), static_cast<off_t>(length)) < 0)
+            io_error("punch hole in consumed input");
+#else
+        (void)offset;
+        throw std::runtime_error("--consume-input is unsupported on this platform");
+#endif
+    }
+    void truncate() const {
+        if (ftruncate(fd_, 0) < 0) io_error("truncate consumed input");
     }
     void read_records(Record* data, size_t count) const {
         auto* bytes = reinterpret_cast<unsigned char*>(data);
@@ -203,9 +255,34 @@ class Sorter {
     uint64_t spilled_ = 0, spill_writes_ = 0, append_reopens_ = 0;
     unsigned depth_ = 0;
     double partition_s_ = 0, read_s_ = 0, sort_s_ = 0, gather_s_ = 0, write_s_ = 0;
+    double classifier_wait_s_ = 0, writer_wait_s_ = 0;
+    double spill_copy_s_ = 0, spill_flush_s_ = 0;
+    uint64_t spill_copies_ = 0;
+    uint64_t timed_handoffs_ = 0;
+    uint64_t misaligned_output_writes_ = 0, misaligned_spill_writes_ = 0;
+    uint64_t input_punched_ = 0;
+    bool warned_unaligned_spills_ = false;
 
     size_t next_part_ = 0;
-    std::unique_ptr<Record[]> output_buffer_;
+    // Holds one block plus an unaligned carry from the previous leaf, so every
+    // output write except the last starts and ends on a 16 KiB boundary.
+    Records output_buffer_;
+    size_t output_used_ = 0;
+    uint64_t output_offset_ = 0;
+
+    void write_output(bool last) {
+        size_t n = output_used_;
+        if (!last) n -= n % aligned_records;
+        if (!n) return;
+        if (output_offset_ % io_align) ++misaligned_output_writes_;
+        const auto start = Clock::now();
+        output_.write_records(output_buffer_.get(), n);
+        write_s_ += seconds_since(start);
+        output_offset_ += n * sizeof(Record);
+        output_used_ -= n;
+        if (output_used_)
+            std::memmove(output_buffer_.get(), output_buffer_.get() + n, output_used_ * sizeof(Record));
+    }
 
     void sort_leaf(File& input, size_t count, unsigned prefix) {
         if (!count) {
@@ -213,7 +290,7 @@ class Sorter {
             return;
         }
         auto start = Clock::now();
-        auto records = std::make_unique_for_overwrite<Record[]>(count);
+        auto records = allocate_records(count);
         input.read_records(records.get(), count);
         input.finish();
 
@@ -261,23 +338,24 @@ class Sorter {
             constexpr size_t min_gather_records = 8192;
             const auto gather_workers = std::min<size_t>(tuning_.gather_workers, (length + min_gather_records - 1) /
                                                           min_gather_records);
+            Record* destination = output_buffer_.get() + output_used_;
             intsort::parallel_for(gather_workers, [&](size_t worker) {
                 for (size_t i = length * worker / gather_workers;
                      i < length * (worker + 1) / gather_workers; ++i)
-                    output_buffer_[i] = records[entries[base + i].index];
+                    destination[i] = records[entries[base + i].index];
             });
             gather_s_ += seconds_since(start);
-            start = Clock::now();
-            output_.write_records(output_buffer_.get(), length);
-            write_s_ += seconds_since(start);
+            output_used_ += length;
+            write_output(false);
         }
     }
 
     struct Partition {
         Path path;
         std::optional<File> file;
-        std::unique_ptr<Record[]> buffer;
+        Records buffer;
         uint64_t count = 0;
+        uint64_t flushed = 0;
         size_t used = 0;
         Key first{};
         unsigned common_prefix = Key{}.size();
@@ -291,8 +369,10 @@ class Sorter {
             }
         }
 
-        void flush(bool uncached, uint64_t& writes, uint64_t& reopens) {
+        void flush(bool uncached, uint64_t& writes, uint64_t& reopens, uint64_t& misaligned) {
             if (!used) return;
+            if (flushed % io_align) ++misaligned;
+            flushed += used * sizeof(Record);
             if (file) {
                 writes += file->write_records(buffer.get(), used);
             } else {
@@ -324,11 +404,23 @@ class Sorter {
     };
 
     void split(const File& input, uint64_t count, unsigned prefix, bool two_bytes,
-               std::vector<Partition>& parts) {
+               std::vector<Partition>& parts, bool consume) {
         const size_t ranges = parts.size();
-        const size_t capacity = std::max<size_t>(1, tuning_.spill_buffer_mib * mib /
-                                                    (ranges * sizeof(Record)));
-        auto raw = std::make_unique_for_overwrite<Record[]>(block_records_);
+        // Round each range buffer to the nearest aligned size so spill writes stay
+        // aligned without shrinking the configured budget systematically.
+        size_t capacity = std::max<size_t>(1, tuning_.spill_buffer_mib * mib / (ranges * sizeof(Record)));
+        if (capacity >= aligned_records)
+            capacity = (capacity + aligned_records / 2) / aligned_records * aligned_records;
+        else if (tuning_.uncached_spills && !warned_unaligned_spills_) {
+            warned_unaligned_spills_ = true;
+            std::cerr << "warning: " << ranges << " ranges leave " << capacity * sizeof(Record)
+                      << "-byte spill buffers; use --spill-buffer-mib >= "
+                      << (ranges * aligned_records * sizeof(Record) + mib - 1) / mib
+                      << " for aligned uncached spills\n";
+        }
+        auto raw = allocate_records(block_records_);
+        const uint64_t punch_interval = punch_blocks * block_records_ * sizeof(Record);
+        uint64_t read_bytes = 0, punched = 0;
         GroupedBlock current(block_records_, ranges), pending(block_records_, ranges);
         const unsigned classifiers = std::max(1u, tuning_.partition_workers - 1);
         const size_t lanes = std::min<size_t>(classifiers,
@@ -362,6 +454,13 @@ class Sorter {
 
         const size_t open_spill_limit = spill_file_limit();
         size_t open_spills = 0;
+        auto flush = [&](Partition& part) {
+            if (!part.used) return;
+            const auto start = tuning_.stats ? Clock::now() : Clock::time_point{};
+            part.flush(tuning_.uncached_spills, spill_writes_, append_reopens_,
+                       misaligned_spill_writes_);
+            if (tuning_.stats) spill_flush_s_ += seconds_since(start);
+        };
         auto drain = [&] {
             for (size_t r = 0, begin = 0; r < ranges; ++r) {
                 size_t i = begin;
@@ -377,7 +476,7 @@ class Sorter {
                         part.file->finish();
                         part.file.reset();
                     }
-                    part.buffer = std::make_unique_for_overwrite<Record[]>(capacity);
+                    part.buffer = allocate_records(capacity);
                     std::memcpy(part.first.data(), pending.records[i].data(), part.first.size());
                 }
                 const unsigned known = two_bytes ? prefix : prefix + 1;
@@ -386,16 +485,22 @@ class Sorter {
                 part.count += begin - i;
                 while (i < begin) {
                     const auto n = std::min(begin - i, capacity - part.used);
+                    const auto start = tuning_.stats ? Clock::now() : Clock::time_point{};
                     std::copy_n(pending.records.get() + i, n, part.buffer.get() + part.used);
+                    if (tuning_.stats) {
+                        spill_copy_s_ += seconds_since(start);
+                        ++spill_copies_;
+                    }
                     i += n;
                     part.used += n;
-                    if (part.used == capacity) part.flush(tuning_.uncached_spills, spill_writes_, append_reopens_);
+                    if (part.used == capacity) flush(part);
                 }
             }
         };
 
         // The writer consumes the previous block in input order while the
         // classifier prepares the next one. Never unwind through a GCD callback.
+        bool have_pending = false;
         while (count) {
             const size_t length = std::min<uint64_t>(count, block_records_);
             if (tuning_.partition_workers == 1) {
@@ -403,20 +508,44 @@ class Sorter {
                 classify(length);
             } else {
                 std::exception_ptr errors[2];
+                const bool time_handoff = tuning_.stats && have_pending;
+                Clock::time_point finished[2];
                 intsort::parallel_for(2, [&](size_t stage) {
                     try {
                         if (stage == 0) classify(length);
                         else drain();
+                        if (time_handoff) finished[stage] = Clock::now();
                     } catch (...) { errors[stage] = std::current_exception(); }
                 });
                 for (auto& error : errors) if (error) std::rethrow_exception(error);
+                if (time_handoff) {
+                    // Both buffers can advance only when the slower stage finishes.
+                    const double gap = std::chrono::duration<double>(finished[1] - finished[0]).count();
+                    classifier_wait_s_ += std::max(0.0, gap);
+                    writer_wait_s_ += std::max(0.0, -gap);
+                    ++timed_handoffs_;
+                }
             }
             std::swap(current, pending);
+            have_pending = true;
             count -= length;
+            // Every byte before read_bytes now lives in a classified block.
+            read_bytes += length * sizeof(Record);
+            if (consume && read_bytes - punched >= punch_interval) {
+                const uint64_t end = read_bytes - read_bytes % hole_align;
+                input.punch_hole(punched, end - punched);
+                input_punched_ += end - punched;
+                punched = end;
+            }
         }
         drain();
+        if (consume) {
+            // Release the unaligned tail too; nothing reads the input again.
+            input.truncate();
+            input_punched_ += read_bytes - punched;
+        }
         for (auto& part : parts) {
-            part.flush(tuning_.uncached_spills, spill_writes_, append_reopens_);
+            flush(part);
             if (part.file) part.file->finish();
             part.file.reset();
             part.buffer.reset();
@@ -428,8 +557,8 @@ public:
         : scratch_(scratch), output_(output),
           leaf_records_(std::min<size_t>(UINT32_MAX, memory_bytes / (sizeof(Record) + sizeof(Entry)))),
           workers_(workers ? workers : intsort::default_workers()),
-          tuning_(tuning), block_records_(tuning.block_mib * mib / sizeof(Record)),
-          output_buffer_(std::make_unique_for_overwrite<Record[]>(block_records_)) {
+          tuning_(tuning), block_records_(block_records_for(tuning.block_mib)),
+          output_buffer_(allocate_records(block_records_ + aligned_records)) {
         if (!tuning_.partition_workers) tuning_.partition_workers = workers_;
         if (!tuning_.gather_workers) tuning_.gather_workers = workers_;
     }
@@ -439,21 +568,31 @@ public:
                   << " spill_writes=" << spill_writes_
                   << " mean_spill_write_bytes=" << (spill_writes_ ? spilled_ / spill_writes_ : 0)
                   << " spill_append_reopens=" << append_reopens_
+                  << " timed_handoffs=" << timed_handoffs_
+                  << " spill_copies=" << spill_copies_ << " spill_copy_s=" << spill_copy_s_
+                  << " spill_flush_s=" << spill_flush_s_
+                  << " classifier_wait_s=" << classifier_wait_s_ << " writer_wait_s=" << writer_wait_s_
                   << " partition_s=" << partition_s_ << " leaf_read_s=" << read_s_
                   << " leaf_sort_s=" << sort_s_ << " gather_s=" << gather_s_
-                  << " output_write_s=" << write_s_ << " fsync_s=" << sync_s << '\n';
+                  << " output_write_s=" << write_s_ << " fsync_s=" << sync_s
+                  << " misaligned_output_writes=" << misaligned_output_writes_
+                  << " misaligned_spill_writes=" << misaligned_spill_writes_
+                  << " input_punched_bytes=" << input_punched_ << '\n';
     }
+
+    // Write the final partial block; call once after the top-level sort.
+    void finish() { write_output(true); }
+    uint64_t input_punched() const { return input_punched_; }
 
     void sort(File& input, uint64_t count, unsigned prefix, unsigned depth = 0) {
         if (prefix == Key{}.size()) {
             while (count) {
                 const size_t length = std::min<uint64_t>(count, block_records_);
-                auto start = Clock::now();
-                input.read_records(output_buffer_.get(), length);
+                const auto start = Clock::now();
+                input.read_records(output_buffer_.get() + output_used_, length);
                 read_s_ += seconds_since(start);
-                start = Clock::now();
-                output_.write_records(output_buffer_.get(), length);
-                write_s_ += seconds_since(start);
+                output_used_ += length;
+                write_output(false);
                 count -= length;
             }
             input.finish();
@@ -468,7 +607,8 @@ public:
             const size_t ranges = two_bytes ? (tuning_.ranges ? tuning_.ranges : target) : 256;
             std::vector<Partition> partitions(ranges);
             auto start = Clock::now();
-            split(input, count, prefix, two_bytes, partitions);
+            split(input, count, prefix, two_bytes, partitions,
+                  depth == 0 && tuning_.consume_input);
             partition_s_ += seconds_since(start);
             depth_ = std::max(depth_, depth + 1);
             spilled_ += count * sizeof(Record);
@@ -490,7 +630,7 @@ uint64_t sort_file(const std::string& input_path, const std::string& output_path
                    size_t memory_bytes, unsigned workers, const Tuning& tuning) {
     if (std::filesystem::symlink_status(output_path).type() != std::filesystem::file_type::not_found)
         throw std::runtime_error("JouleSort output already exists");
-    File input(open(input_path.c_str(), O_RDONLY | O_NONBLOCK));
+    File input(open(input_path.c_str(), tuning.consume_input ? O_RDWR : O_RDONLY));
     input.configure_cache(tuning.uncached_input);
 #ifndef __APPLE__
     if (tuning.full_sync || tuning.uncached_spills || tuning.uncached_output)
@@ -502,12 +642,24 @@ uint64_t sort_file(const std::string& input_path, const std::string& output_path
         throw std::runtime_error("input must be a regular file of complete 100-byte records");
     const uint64_t count = info.st_size / sizeof(Record);
     const Scratch scratch(output_path);
-    check_space(scratch / ".", info.st_size);
+    uint64_t required = info.st_size;
+    if (tuning.consume_input) {
+        struct stat scratch_info{};
+        if (stat((scratch / ".").c_str(), &scratch_info) < 0) io_error("stat scratch directory");
+        if (scratch_info.st_dev == info.st_dev) {
+            // Spills replace freed input, and leaves free spills as output grows.
+            // Unfreed input never exceeds one punch interval plus a block.
+            const uint64_t block = block_records_for(tuning.block_mib) * sizeof(Record);
+            required = std::min<uint64_t>(required, (punch_blocks + 2) * block + 64 * mib);
+        }
+    }
+    check_space(scratch / ".", required);
     const auto temporary = scratch / "output";
     File output(open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600));
     output.configure_cache(tuning.uncached_output);
     Sorter sorter(scratch, output, memory_bytes, workers, tuning);
     sorter.sort(input, count, 0);
+    sorter.finish();
     const auto sync_start = Clock::now();
 #ifdef __APPLE__
     if (tuning.full_sync) {
@@ -520,6 +672,8 @@ uint64_t sort_file(const std::string& input_path, const std::string& output_path
     // Publishing with link enforces the absent-output rule even if another process races us.
     if (link(temporary.c_str(), output_path.c_str()) < 0) io_error("publish sorted output");
     if (tuning.full_sync) std::cerr << "F_FULLFSYNC succeeded\n";
+    if (sorter.input_punched())
+        std::cerr << "Consumed input: " << input_path << " was truncated to 0 bytes\n";
     if (tuning.stats) sorter.report(sync_s);
     return count;
 }

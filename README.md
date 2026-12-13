@@ -235,14 +235,100 @@ two striped SSDs. Wall energy was unmeasured in these local comparisons.
 ### Apple M6 — proposed configuration for 1 TB
 
 Build on the M6 and start with 128 ranges if it has enough free unified
-memory for a 16 GiB leaf budget. Validation of this configuration on the M6 is pending. Replace the paths with
-the mounted input and output volumes. The output file must be new.
+memory for a 16 GiB leaf budget. Validation of this configuration on the M6 is
+pending.
+
+#### Disk layout
+
+Keep the input on an external SSD, and the output and spill files on the
+internal disk. The input is only read, so it stays intact. That satisfies the
+Daytona rule as well as Indy, and the same file can be reused for every run.
+
+| Point in the run | External SSD | Internal: spills | Internal: output |
+|---|---:|---:|---:|
+| Start | 1 TB input | 0 | 0 |
+| End of partitioning | 1 TB | 1 TB | 0 |
+| Halfway through leaf sorts | 1 TB | ~0.5 TB | ~0.5 TB |
+| End | 1 TB | 0 | 1 TB |
+
+Each spill file is freed as soon as its leaf is read, so the internal disk peaks
+at about 1 TB plus macOS. A 2 TB internal disk is enough. During partitioning
+the internal SSD only writes, while the external SSD supplies the reads. The
+external drive's power counts in every measurement: a bus-powered enclosure is
+already included in the Mac's wall reading, and a self-powered one must be on
+the same meter.
+
+#### One-time setup
+
+1. Format the external SSD as APFS. **This erases it.** Check the disk number
+   first:
+
+   ```sh
+   diskutil list external                 # find it, e.g. /dev/disk4
+   diskutil eraseDisk APFS JouleInput GPT disk4
+   ```
+
+2. Keep background I/O off both disks. Spotlight and Time Machine would add
+   reads, writes and power to measured runs. A local snapshot would also keep
+   deleted spill blocks allocated.
+
+   ```sh
+   sudo mdutil -i off /Volumes/JouleInput
+   sudo tmutil disable
+   tmutil listlocalsnapshots /    # delete any with tmutil deletelocalsnapshots
+   ```
+
+3. Create the output folder on the internal disk. A name ending in `.noindex`
+   keeps Spotlight out:
+
+   ```sh
+   mkdir -p ~/joulesort.noindex
+   ```
+
+4. Generate the input once, and record its checksum. valsort also reports that
+   the input is unsorted; only the checksum matters here:
+
+   ```sh
+   cd /Volumes/JouleInput && gensort -a 10000000000 joule-1tb.dat
+   valsort joule-1tb.dat 2>&1 | grep Checksum
+   ```
+
+5. Check the link speed with a cold read. Under about 3 GB/s, the enclosure or
+   cable will slow partitioning. System Information → Thunderbolt/USB shows the
+   negotiated speed.
+
+   ```sh
+   diskutil unmount /Volumes/JouleInput && diskutil mount JouleInput
+   dd if=/Volumes/JouleInput/joule-1tb.dat of=/dev/null bs=16m count=2000
+   ```
+
+#### Each run
+
+Remounting the external volume drops its cached pages, so the input is read
+cold without `purge`. Set `--memory-mib` from the M6's RAM, leaving room for
+macOS and the sorter's other buffers; about three quarters of physical memory
+is a reasonable start.
 
 ```sh
-make -B CPU=native intsort
+make -B CPU=native intsort                                         # once per build
+rm -f ~/joulesort.noindex/sorted.dat                               # output must be new
+diskutil unmount /Volumes/JouleInput && diskutil mount JouleInput  # cold input
+df -h /                                                            # need > 1 TB free
+
 ./intsort joulesort --memory-mib 16384 --ranges 128 --block-mib 16 \
-  --spill-buffer-mib 128 --stats /Volumes/Input/joule-1tb.dat /Volumes/Output/sorted.dat
+  --spill-buffer-mib 128 --full-sync --stats \
+  /Volumes/JouleInput/joule-1tb.dat ~/joulesort.noindex/sorted.dat
+
+valsort ~/joulesort.noindex/sorted.dat                             # checksum must match step 4
 ```
+
+Do not use `benchmarks/joulesort/energy.py` at this size: it copies the input
+to the internal disk before every trial. Before committing to the external
+input, compare a 20 GB run with the input on an external SSD against the
+input on the internal disk on the M1. Keep `--ranges 128` so only the input
+location changes.
+
+#### Tuning
 
 The automatic worker setting uses the detected performance-core count. Use
 `--threads N` to set the base worker count, `--partition-threads N` to tune
@@ -254,9 +340,33 @@ records and indexes per leaf. With less RAM, lower `--memory-mib` and omit
 `--ranges` to select the fanout from the input size and budget. Oversized or
 skewed ranges fall back to recursive byte partitioning.
 
-A nominal 2 TB system disk cannot hold both 1 TB files plus macOS. Put the
-input on a separate volume and leave more than 1 TB actually free on the output
-volume. Scratch lives beside the output. Consumed partitions are reclaimed as
+#### Alternative: one internal disk with `--consume-input`
+
+Without an external drive, a 2 TB internal disk cannot hold the 1 TB input,
+1 TB of spills, and macOS at the same time. `--consume-input` frees input the
+sorter has already read (`F_PUNCHHOLE`, APFS only) every four blocks while
+partitioning, then truncates the input to 0 bytes. Spill space replaces freed
+input, so the peak stays near 1 TB. When the input and scratch share a volume,
+the starting space check drops to about six blocks plus 64 MiB. Inputs that fit
+in one leaf never spill and are left intact. **The input is lost; regenerate it
+with gensort before each run.** Generate it rather than copying a master file:
+an APFS copy is a clone, and freeing it releases no space.
+
+```sh
+./intsort joulesort --consume-input --memory-mib 16384 --ranges 128 --block-mib 16 \
+  --spill-buffer-mib 128 --full-sync --stats ~/joule-1tb.dat ~/joulesort.noindex/sorted.dat
+```
+
+Confirm this with the Sort Benchmark committee before relying on it. The FAQ
+never allows Daytona sorts to destroy the input. Indy sorts may destroy it only
+when there is not enough space for both input and output. The FAQ's example
+deletes the input after phase 1 has read all of it, while this option frees
+each chunk during phase 1. The FAQ also does not say whether JouleSort has Indy
+and Daytona variants.
+
+#### Space checks and run statistics
+
+Scratch lives beside the output. Consumed partitions are reclaimed as
 output grows. Recursive splitting temporarily requires additional space for
 the range being repartitioned. The sorter checks available bytes before
 starting and before each recursive spill. These checks do not reserve space.
@@ -276,6 +386,17 @@ Use `--uncached-input`, `--uncached-spills`, and `--uncached-output`
 individually or together to request `F_NOCACHE` on the selected file handles.
 The spills option covers creation, append reopens, and rereads. Each setting
 applies to handles opened by this process. Prepare cold input separately.
+
+Uncached transfers skip the cache only when buffers, file offsets, and lengths
+are page aligned. All I/O buffers are 16 KiB aligned. Block sizes are rounded
+down to multiples of 4,096 records (400 KiB, a whole number of 16 KiB pages).
+Each range's spill buffer is rounded to the nearest such multiple when it holds
+at least 4,096 records. The output writer carries each leaf's unaligned tail
+into the next block, so every output write except the last is aligned. Spill
+buffers need `--spill-buffer-mib` of at least 0.39 MiB per range; otherwise
+spills stay unaligned, and `--uncached-spills` prints a warning. `--stats`
+reports `misaligned_output_writes`, `misaligned_spill_writes`, and
+`input_punched_bytes`. Measurements in this README predate alignment.
 
 With `--stats`, `spill_writes` counts successful spill write system calls
 and `mean_spill_write_bytes` is the total spill bytes divided by that count,
