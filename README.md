@@ -5,7 +5,54 @@ ascending numeric order. Defaults: unsigned 64-bit integers, little-endian files
 Signed values use two's-complement representation. Output keeps the input format;
 files have no header, separators, or padding.
 
-## Build and run
+The `joulesort` command is an external sorter for the
+[JouleSort benchmark](https://sortbenchmark.org/): 100-byte records, sorted by
+their first 10 bytes. To run it, start with the next section.
+
+## How to run JouleSort
+
+Build from the source folder on the Mac that will run the benchmark
+(macOS with the Xcode command line tools, `xcode-select --install`):
+
+```sh
+clang++ -O3 -std=c++20 -mcpu=native -pthread -I. main.cpp joulesort.cpp -o intsort
+```
+
+Sort a 1 TB (10^10-record) input made with `gensort -a`:
+
+```sh
+./intsort joulesort --memory-mib 16384 --ranges 128 --block-mib 16 \
+  --spill-buffer-mib 128 --full-sync --stats INPUT.dat OUTPUT.dat
+```
+
+- **OUTPUT.dat must not exist yet.** Delete it between runs.
+- **Disk space:** temporary files go in the output's folder, so that drive needs
+  about 1.05 TB free. Spill files are freed as their ranges are sorted, so the
+  output's drive peaks near 1 TB. Keep the input on another drive, or see
+  [`--consume-input`](#single-disk-option---consume-input).
+- **Cold input:** before each timed run, unmount and remount the input's drive
+  if it's external, or run `sudo purge` if it's internal.
+- **Memory:** keep `--memory-mib` at or below about 60% of RAM. With under about
+  20 GB of RAM, lower it and drop `--ranges 128`. See [Tuning](#tuning).
+- **Cores:** all performance cores are used by default; no thread flag is needed.
+- **Success:** exit code 0, and stderr ends with
+  `Sorted 10000000000 records in X s`. `--stats` adds a line of per-phase
+  timings; for the full input, expect `spill_bytes=1000000000000` and
+  `max_partition_depth=1`.
+- **Validation:** `valsort OUTPUT.dat` must print `SUCCESS` and the same
+  checksum as the input. Validate outside the timed and metered interval.
+- **Background I/O:** turn off Spotlight on the drives involved
+  (`sudo mdutil -i off /Volumes/NAME`) and Time Machine (`sudo tmutil disable`).
+  A Time Machine local snapshot keeps freed spill space allocated.
+
+For an official result, follow the [Sort Benchmark FAQ](https://sortbenchmark.org/FAQ.html):
+AC wall power sampled at least once a second, five consecutive runs with cold
+input, and the average energy with its standard deviation. The report also
+needs a skewed-key run: sort an input made with `gensort -a -s` the same way.
+The [M6 test kit](benchmarks/joulesort/m6-kit/README.md) wraps these steps in
+a script.
+
+## Integer sorter: build and run
 
 Requires macOS, Apple Command Line Tools (`xcode-select --install`), and `make`.
 The default ARM build targets the host CPU and uses no third-party libraries.
@@ -232,106 +279,7 @@ two striped SSDs. Wall energy was unmeasured in these local comparisons.
 [ELSAR (2022)](https://sortbenchmark.org/ELSAR2022.pdf),
 [AMR5 (2023)](https://sortbenchmark.org/AMR5Sort2023.pdf).
 
-### Apple M6 — proposed configuration for 1 TB
-
-Build on the M6 and start with 128 ranges if it has enough free unified
-memory for a 16 GiB leaf budget. Validation of this configuration on the M6 is
-pending. To have someone else run it on their own 1 TB input, send them the
-[M6 test kit](benchmarks/joulesort/m6-kit/README.md). It builds from source,
-runs a quick check and then the 1 TB runs in stages, and packs the results to
-send back.
-
-#### Disk layout
-
-Keep the input on an external SSD, and the output and spill files on the
-internal disk. The input is only read, so it stays intact. That satisfies the
-Daytona rule as well as Indy, and the same file can be reused for every run.
-
-| Point in the run | External SSD | Internal: spills | Internal: output |
-|---|---:|---:|---:|
-| Start | 1 TB input | 0 | 0 |
-| End of partitioning | 1 TB | 1 TB | 0 |
-| Halfway through leaf sorts | 1 TB | ~0.5 TB | ~0.5 TB |
-| End | 1 TB | 0 | 1 TB |
-
-Each spill file is freed as soon as its leaf is read, so the internal disk peaks
-at about 1 TB plus macOS. A 2 TB internal disk is enough. During partitioning
-the internal SSD only writes, while the external SSD supplies the reads. The
-external drive's power counts in every measurement: a bus-powered enclosure is
-already included in the Mac's wall reading, and a self-powered one must be on
-the same meter.
-
-#### One-time setup
-
-1. Format the external SSD as APFS. **This erases it.** Check the disk number
-   first:
-
-   ```sh
-   diskutil list external                 # find it, e.g. /dev/disk4
-   diskutil eraseDisk APFS JouleInput GPT disk4
-   ```
-
-2. Keep background I/O off both disks. Spotlight and Time Machine would add
-   reads, writes and power to measured runs. A local snapshot would also keep
-   deleted spill blocks allocated.
-
-   ```sh
-   sudo mdutil -i off /Volumes/JouleInput
-   sudo tmutil disable
-   tmutil listlocalsnapshots /    # delete any with tmutil deletelocalsnapshots
-   ```
-
-3. Create the output folder on the internal disk. A name ending in `.noindex`
-   keeps Spotlight out:
-
-   ```sh
-   mkdir -p ~/joulesort.noindex
-   ```
-
-4. Generate the input once, and record its checksum. valsort also reports that
-   the input is unsorted; only the checksum matters here:
-
-   ```sh
-   cd /Volumes/JouleInput && gensort -a 10000000000 joule-1tb.dat
-   valsort joule-1tb.dat 2>&1 | grep Checksum
-   ```
-
-5. Check the link speed with a cold read. Under about 3 GB/s, the enclosure or
-   cable will slow partitioning. System Information → Thunderbolt/USB shows the
-   negotiated speed.
-
-   ```sh
-   diskutil unmount /Volumes/JouleInput && diskutil mount JouleInput
-   dd if=/Volumes/JouleInput/joule-1tb.dat of=/dev/null bs=16m count=2000
-   ```
-
-#### Each run
-
-Remounting the external volume drops its cached pages, so the input is read
-cold without `purge`. Set `--memory-mib` from the M6's RAM, leaving room for
-macOS and the sorter's other buffers; about three quarters of physical memory
-is a reasonable start.
-
-```sh
-make -B CPU=native intsort                                         # once per build
-rm -f ~/joulesort.noindex/sorted.dat                               # output must be new
-diskutil unmount /Volumes/JouleInput && diskutil mount JouleInput  # cold input
-df -h /                                                            # need > 1 TB free
-
-./intsort joulesort --memory-mib 16384 --ranges 128 --block-mib 16 \
-  --spill-buffer-mib 128 --full-sync --stats \
-  /Volumes/JouleInput/joule-1tb.dat ~/joulesort.noindex/sorted.dat
-
-valsort ~/joulesort.noindex/sorted.dat                             # checksum must match step 4
-```
-
-Do not use `benchmarks/joulesort/energy.py` at this size: it copies the input
-to the internal disk before every trial. Before committing to the external
-input, compare a 20 GB run with the input on an external SSD against the
-input on the internal disk on the M1. Keep `--ranges 128` so only the input
-location changes.
-
-#### Tuning
+### Tuning
 
 The automatic worker setting uses the detected performance-core count. Use
 `--threads N` to set the base worker count, `--partition-threads N` to tune
@@ -343,41 +291,24 @@ records and indexes per leaf. With less RAM, lower `--memory-mib` and omit
 `--ranges` to select the fanout from the input size and budget. Oversized or
 skewed ranges fall back to recursive byte partitioning.
 
-#### Alternative: one internal disk with `--consume-input`
+### Single-disk option: `--consume-input`
 
-Without an external drive, a 2 TB internal disk cannot hold the 1 TB input,
-1 TB of spills, and macOS at the same time. `--consume-input` frees input the
-sorter has already read (`F_PUNCHHOLE`, APFS only) every four blocks while
-partitioning, then truncates the input to 0 bytes. Spill space replaces freed
-input, so the peak stays near 1 TB. When the input and scratch share a volume,
-the starting space check drops to about six blocks plus 64 MiB. Inputs that fit
-in one leaf never spill and are left intact. **The input is lost; regenerate it
-with gensort before each run.** Generate it rather than copying a master file:
-an APFS copy is a clone, and freeing it releases no space.
+A 2 TB disk cannot hold a 1 TB input, 1 TB of spills, and macOS at once.
+`--consume-input` frees input the sorter has already read (`F_PUNCHHOLE`, APFS
+only) every four blocks while partitioning, then truncates the input to 0
+bytes, so the peak stays near 1 TB. **The input is lost**: regenerate it with
+gensort before each run. Don't copy a master file instead, because an APFS copy
+is a clone and freeing it releases no space. Inputs that fit in one leaf never
+spill and are left intact.
 
-```sh
-./intsort joulesort --consume-input --memory-mib 16384 --ranges 128 --block-mib 16 \
-  --spill-buffer-mib 128 --full-sync --stats ~/joule-1tb.dat ~/joulesort.noindex/sorted.dat
-```
+The FAQ never allows Daytona sorts to destroy the input, and allows Indy sorts
+to only when input and output don't both fit. Its example deletes the input
+after phase 1 has read all of it, while this option frees each chunk during
+phase 1. Confirm with the Sort Benchmark committee before relying on it.
 
-Confirm this with the Sort Benchmark committee before relying on it. The FAQ
-never allows Daytona sorts to destroy the input. Indy sorts may destroy it only
-when there is not enough space for both input and output. The FAQ's example
-deletes the input after phase 1 has read all of it, while this option frees
-each chunk during phase 1. The FAQ also does not say whether JouleSort has Indy
-and Daytona variants.
-
-#### Space checks and run statistics
-
-Scratch lives beside the output. Consumed partitions are reclaimed as
-output grows. Recursive splitting temporarily requires additional space for
-the range being repartitioned. The sorter checks available bytes before
-starting and before each recursive spill. These checks do not reserve space.
-
-For the full input, look for `spill_bytes=1000000000000` and
-`max_partition_depth=1`. Times cover partitioning (including overlapped I/O),
-leaf reads, leaf sorts, gathering, output writes, and the final fsync. Compare
-wall energy on the target Mac at the same memory budget and cache conditions.
+The sorter checks free space before starting and before each recursive spill.
+These checks do not reserve space. Recursive splitting of an oversized range
+temporarily needs room for that range.
 
 ### Measuring disk I/O on macOS
 
@@ -428,31 +359,3 @@ At matched per-range buffering, both range counts had similar elapsed times.
 The smaller per-range buffers quadrupled write calls. Gather time ranged from
 0.69 to 0.89 s. Each uncached mode was sampled once; repeat on the target M6
 with a wall meter before choosing an energy configuration.
-
-The active [JouleSort benchmark](https://sortbenchmark.org/) uses 10 billion
-records (1 TB). For an official measurement, follow the
-[Sort Benchmark FAQ](https://sortbenchmark.org/FAQ.html) for cold input reads,
-external timing, synchronized AC wall-power sampling, and five consecutive
-runs. The example above is a reduced-size timing and correctness check.
-
-With the original comparison-sort implementation, the median external wall-clock
-times on the 4-million-record ASCII sample over
-five local runs per configuration were 0.446 s with one worker, 0.211 s with
-eight workers, and 0.450 s with eight workers and forced spilling (128 MiB).
-The input cache was left warm between runs. All 15 outputs passed `valsort` with
-checksum `1e853107b045ee` and zero duplicate keys.
-
-On the 100-million-record (10 GB) ASCII sample, the median external wall-clock
-time was 17.420 s with the original comparison sort and 16.127 s with the hybrid,
-using eight workers and a 1 GiB leaf budget. Three runs per version alternated
-execution order without clearing the file cache. The checked outputs were
-byte-for-byte identical and passed `valsort` with checksum `2faf0ab746e89a8`.
-
-On a 16 GB M1 Pro with six performance cores, the 10 GB input with a 64 MiB
-leaf budget took 22.74 and 23.18 s with the previous binary. The native build
-with automatic ranges took 13.55 and 14.70 s, using six workers in both cases.
-The final build also took 13.93 s with 128 ranges, 160 MiB of leaf memory,
-16 MiB blocks, and 128 MiB of spill buffers. All three final runs reported
-10,000,000,000 spill bytes at depth one and passed valsort with the same input
-checksum. These local comparisons used external elapsed time and an uncontrolled
-filesystem cache.
