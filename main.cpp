@@ -46,6 +46,8 @@ void usage() {
         "  --uncached-spills      Request F_NOCACHE on spill files (reads and writes)\n"
         "  --uncached-output      Request F_NOCACHE on the sorted output\n"
         "  --full-sync            Require macOS F_FULLFSYNC before publishing output\n"
+        "  --consume-input        DESTROY the input while spilling to save disk space\n"
+        "                         (Indy only; the input is left empty)\n"
         "  --stats                Print phase times and spill counters\n"
         "  --count N      Benchmark element count (default: 1000000)\n"
         "  --repeats N    Benchmark repetitions, 1..100 (default: 3)\n"
@@ -79,6 +81,7 @@ Options parse(int argc, char** argv) {
             if (flag == "--uncached-spills") { o.tuning.uncached_spills = true; continue; }
             if (flag == "--uncached-output") { o.tuning.uncached_output = true; continue; }
             if (flag == "--full-sync") { o.tuning.full_sync = true; continue; }
+            if (flag == "--consume-input") { o.tuning.consume_input = true; continue; }
             if (flag == "--stats") { o.tuning.stats = true; continue; }
             auto parameter = [&](unsigned& value, unsigned limit) {
                 if (++i == argc) throw std::invalid_argument("missing value for " + flag);

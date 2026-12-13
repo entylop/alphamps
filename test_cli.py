@@ -94,6 +94,9 @@ with tempfile.TemporaryDirectory() as directory:
         assert (writes == 0) == (budget == 8)
         assert int(fields["mean_spill_write_bytes"]) == (int(fields["spill_bytes"]) // writes if writes else 0)
         assert (int(fields["max_partition_depth"]) == 0) == (budget == 8)
+        # Leaf boundaries are carried over so output writes stay 16 KiB aligned.
+        assert int(fields["misaligned_output_writes"]) == 0
+        assert int(fields["input_punched_bytes"]) == 0
         if extra:
             assert int(fields["spill_append_reopens"]) > 0
             if sys.platform == "darwin":
@@ -103,6 +106,26 @@ with tempfile.TemporaryDirectory() as directory:
         run("joulesort", source, output, ok=False)
         assert output.read_bytes() == expected
         output.unlink()
+
+    # --consume-input frees the input while spilling and leaves it empty.
+    consumed = root / "consumed"
+    consumed.write_bytes(raw)
+    result = run("joulesort", "--threads", 2, "--memory-mib", 1, "--block-mib", 1,
+                 "--spill-buffer-mib", 1, "--stats", "--consume-input", consumed, output)
+    fields = dict(token.split("=", 1) for token in result.stderr.decode().split() if "=" in token)
+    assert output.read_bytes() == expected
+    assert consumed.stat().st_size == 0
+    assert int(fields["input_punched_bytes"]) == len(raw)
+    assert int(fields["misaligned_output_writes"]) == 0
+    assert b"Consumed input" in result.stderr
+    output.unlink()
+    # Without a spill nothing needs freeing, so the input is kept.
+    consumed.write_bytes(raw)
+    run("joulesort", "--memory-mib", 8, "--consume-input", consumed, output)
+    assert output.read_bytes() == expected
+    assert consumed.read_bytes() == raw
+    output.unlink()
+    consumed.unlink()
     run("joulesort", source, source, ok=False)
     assert source.read_bytes() == raw
     source.write_bytes(b"partial")

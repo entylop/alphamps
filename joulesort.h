@@ -15,6 +15,7 @@ struct Tuning {
     bool uncached_spills = false;
     bool uncached_output = false;
     bool full_sync = false;
+    bool consume_input = false;     // Indy only: free input space as it is partitioned.
     bool stats = false;
 };
 uint64_t sort_file(const std::string& input, const std::string& output,
