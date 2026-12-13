@@ -236,7 +236,7 @@ two striped SSDs. Wall energy was unmeasured in these local comparisons.
 
 Build on the M6 and start with 128 ranges if it has enough free unified
 memory for a 16 GiB leaf budget. Validation of this configuration on the M6 is
-pending. To have someone else run it, send them the
+pending. To have someone else run it on their own 1 TB input, send them the
 [M6 test kit](benchmarks/joulesort/m6-kit/README.md). It builds from source,
 runs a quick check and then the 1 TB runs in stages, and packs the results to
 send back.

@@ -1,9 +1,10 @@
 #!/bin/bash
 # JouleSort kit for an Apple M6: a quick check first, then optional 1 TB runs.
 #
-#   bash run_m6.sh quick [SIZE_GB]          internal disk only, ~1 hour at 50 GB
-#   bash run_m6.sh full VOLUME [RUNS]       1 TB on an external volume, 5 runs
-#   bash run_m6.sh skewed VOLUME [RUNS]     1 TB skewed-key input, 1 run
+#   bash run_m6.sh quick INPUT [SIZE_GB]    tests on the first 50 GB of INPUT, ~1 hour
+#   bash run_m6.sh full INPUT [RUNS]        5 timed sorts of the whole INPUT (1 TB)
+#   bash run_m6.sh skewed INPUT [RUNS]      1 timed sort of a skewed-key INPUT
+#                                           (generated with gensort -s if missing)
 #
 # Each stage writes ~/joulesort-m6-results/<stage>-<time>/ and packs it into
 # ~/joulesort-m6-<stage>-<time>.tar.gz to send back. See README.md first.
@@ -31,11 +32,15 @@ case "$STAGE" in
     *) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
 [ "$(uname -sm)" = "Darwin arm64" ] || die "run this on an Apple Silicon Mac"
-for tool in "$GENSORT" "$VALSORT" clang++ make python3; do
+for tool in "$VALSORT" clang++ make python3; do
     command -v "$tool" >/dev/null ||
-        die "missing $tool (see README.md: gensort/valsort, Xcode command line tools)"
+        die "missing $tool (see README.md: valsort, Xcode command line tools)"
 done
-GENSORT=$(command -v "$GENSORT"); VALSORT=$(command -v "$VALSORT")
+VALSORT=$(command -v "$VALSORT")
+GENSORT=$(command -v "$GENSORT" || true)   # Only needed for skewed inputs.
+INPUT=${2:-}
+[ -n "$INPUT" ] || die "give the path to the input file (see README.md)"
+case "$INPUT" in /*) ;; *) INPUT="$PWD/$INPUT" ;; esac
 
 MEM_BYTES=$(sysctl -n hw.memsize)
 PCORES=$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || sysctl -n hw.physicalcpu)
@@ -56,6 +61,12 @@ echo "stage $STAGE, results in $OUT"
 caffeinate -is -w $$ &
 
 PM_PID=""; KEEPALIVE=""
+start_sudo() {  # Ask for the password once, then keep sudo's timestamp fresh.
+    [ -n "$KEEPALIVE" ] && return
+    sudo -v
+    ( while kill -0 $$ 2>/dev/null; do sudo -n true; sleep 60; done ) &
+    KEEPALIVE=$!
+}
 finish() {
     status=$?
     [ -n "$PM_PID" ] && sudo -n kill "$PM_PID" 2>/dev/null || true
@@ -96,10 +107,7 @@ note "chip power logging (powermetrics needs your password once)"
 if [ "${NO_POWER:-0}" = 1 ]; then
     echo "skipped (NO_POWER=1)"
 else
-    sudo -v
-    # Keep sudo's timestamp fresh so powermetrics can be stopped at the end.
-    ( while kill -0 $$ 2>/dev/null; do sudo -n true; sleep 60; done ) &
-    KEEPALIVE=$!
+    start_sudo
     sudo powermetrics --samplers cpu_power -i 1000 -o "$OUT/powermetrics.txt" >/dev/null 2>&1 &
     PM_PID=$!
     sleep 3
@@ -117,63 +125,77 @@ harness() {  # suite input checksum rounds label
 }
 
 if [ "$STAGE" = quick ]; then
-    SIZE_GB=${2:-50}
-    RECORDS=$(( SIZE_GB * 10000000 ))
-    # Input + cold copy + spills (or output), plus slack.
+    SIZE_GB=${3:-50}
+    [ -f "$INPUT" ] || die "no input file at $INPUT"
+    [ "$(stat -f %z "$INPUT")" -ge $(( SIZE_GB * 1000000000 )) ] ||
+        die "$INPUT is smaller than ${SIZE_GB} GB"
+    # Sample + cold copy + spills (or output), plus slack.
     NEED=$(( SIZE_GB * 33 / 10 + 20 ))
     [ "$(free_gb "$WORK")" -ge "$NEED" ] || die "need ${NEED} GB free on the internal disk"
 
-    note "generate ${SIZE_GB} GB uniform input"
-    "$GENSORT" -a "$RECORDS" "$WORK/uniform.dat"
-    SUM=$(checksum_of "$WORK/uniform.dat"); echo "checksum $SUM"
+    note "copy the first ${SIZE_GB} GB of the input"
+    head -c $(( SIZE_GB * 1000000000 )) "$INPUT" > "$WORK/sample.dat"
+    SUM=$(checksum_of "$WORK/sample.dat"); echo "checksum $SUM"
     note "storage floor vs sort (roofline suite)"
-    harness roofline "$WORK/uniform.dat" "$SUM" 2 roofline
+    harness roofline "$WORK/sample.dat" "$SUM" 2 roofline
     note "cached vs uncached sort"
-    harness uncached "$WORK/uniform.dat" "$SUM" 2 uncached
-    rm -f "$WORK/uniform.dat"
+    harness uncached "$WORK/sample.dat" "$SUM" 2 uncached
+    rm -f "$WORK/sample.dat"
 
-    note "generate ${SIZE_GB} GB skewed input"
-    "$GENSORT" -a -s "$RECORDS" "$WORK/skewed.dat"
-    SUM=$(checksum_of "$WORK/skewed.dat"); echo "checksum $SUM"
-    note "skewed-key sort"
-    harness base "$WORK/skewed.dat" "$SUM" 2 skewed
-    rm -f "$WORK/skewed.dat"
+    if [ -n "$GENSORT" ]; then
+        note "generate ${SIZE_GB} GB skewed input"
+        "$GENSORT" -a -s $(( SIZE_GB * 10000000 )) "$WORK/skewed.dat"
+        SUM=$(checksum_of "$WORK/skewed.dat"); echo "checksum $SUM"
+        note "skewed-key sort"
+        harness base "$WORK/skewed.dat" "$SUM" 2 skewed
+        rm -f "$WORK/skewed.dat"
+    else
+        note "skewed-key sort skipped (gensort not found)"
+    fi
     exit 0
 fi
 
-# Full and skewed stages: input on an external volume, output on the internal disk.
-VOL=${2:-}
-[ -n "$VOL" ] && [ -d "$VOL" ] || die "give the external volume, e.g. /Volumes/JouleInput"
-VOL=${VOL%/}
-if [ "$STAGE" = full ]; then
-    RUNS=${3:-5}; INPUT="$VOL/joule-1tb.dat"; GEN_FLAGS=(-a)
-else
-    RUNS=${3:-1}; INPUT="$VOL/joule-1tb-skewed.dat"; GEN_FLAGS=(-a -s)
-fi
+# Full and skewed stages: sort the whole input; output goes to the internal disk.
+if [ "$STAGE" = full ]; then RUNS=${3:-5}; else RUNS=${3:-1}; fi
 OUTPUT="$WORK/sorted.dat"
-[ "$(stat -f %d "$VOL")" != "$(stat -f %d "$WORK")" ] ||
-    die "$VOL is on the internal disk; the input must be on an external volume"
-DEV=$(diskutil info "$VOL" | awk -F': *' '/Device Node/ {print $2}')
-[ -n "$DEV" ] || die "cannot find the device for $VOL"
 rm -f "$OUTPUT"
-[ "$(free_gb "$WORK")" -ge 1050 ] || die "need about 1.05 TB free on the internal disk"
-mdutil -s "$VOL" 2>&1 | grep -qi disabled ||
-    echo "WARNING: Spotlight is on for $VOL; run: sudo mdutil -i off $VOL"
+if [ ! -f "$INPUT" ]; then
+    [ "$STAGE" = skewed ] || die "no input file at $INPUT"
+    [ -n "$GENSORT" ] || die "gensort is needed to generate the skewed input"
+    note "generate 1 TB skewed input at $INPUT (this takes a long time)"
+    "$GENSORT" -a -s 10000000000 "$INPUT"
+fi
+SIZE=$(stat -f %z "$INPUT")
+[ $(( SIZE % 100 )) = 0 ] || die "$INPUT is not whole 100-byte records"
+[ "$SIZE" = 1000000000000 ] || echo "NOTE: $INPUT holds $(( SIZE / 100 )) records; the benchmark size is 10^10."
+# Room for spills, then output, beside the existing input.
+NEED=$(( SIZE / 1000000000 + SIZE / 20000000000 + 1 ))
+[ "$(free_gb "$WORK")" -ge "$NEED" ] || die "need ${NEED} GB free on the internal disk"
+MOUNT=$(df -P "$INPUT" | awk 'NR == 2 {m = $6; for (i = 7; i <= NF; i++) m = m " " $i; print m}')
+if [ "$(stat -f %d "$INPUT")" = "$(stat -f %d "$WORK")" ]; then
+    COLD=purge   # Input on the internal disk: drop the whole file cache.
+    start_sudo
+else
+    COLD=remount # Input on another volume: unmounting drops its cached pages.
+    DEV=$(diskutil info "$MOUNT" | awk -F': *' '/Device Node/ {print $2}')
+    [ -n "$DEV" ] || die "cannot find the device for $MOUNT"
+    mdutil -s "$MOUNT" 2>&1 | grep -qi disabled ||
+        echo "WARNING: Spotlight is on for $MOUNT; run: sudo mdutil -i off \"$MOUNT\""
+fi
+echo "input on $MOUNT; cold reads by $COLD"
 if tmutil listlocalsnapshots / 2>/dev/null | grep -q com.apple; then
     echo "WARNING: Time Machine local snapshots exist; they can keep freed spill space allocated."
 fi
 
-if [ ! -f "$INPUT" ]; then
-    [ "$(free_gb "$VOL")" -ge 1001 ] || die "need 1 TB free on $VOL to generate the input"
-    note "generate 1 TB input on $VOL (this takes a long time)"
-    "$GENSORT" "${GEN_FLAGS[@]}" 10000000000 "$INPUT"
+# The checksum is cached in the kit's folder, keyed by the input's name, size and date.
+SUMFILE="$WORK/$(basename "$INPUT").$SIZE.$(stat -f %m "$INPUT").checksum"
+if [ -n "${CHECKSUM:-}" ]; then
+    echo "$CHECKSUM" > "$SUMFILE"
+elif [ ! -s "$SUMFILE" ]; then
+    note "input checksum (reads the whole input once; cached for later runs)"
+    checksum_of "$INPUT" > "$SUMFILE"
 fi
-[ "$(stat -f %z "$INPUT")" = 1000000000000 ] || die "$INPUT is not 10^10 records"
-if [ ! -s "$INPUT.checksum" ]; then
-    note "input checksum (reads 1 TB once; cached for later stages)"
-    checksum_of "$INPUT" > "$INPUT.checksum"
-fi
-SUM=$(cat "$INPUT.checksum"); echo "input checksum $SUM"
+SUM=$(cat "$SUMFILE"); echo "input checksum $SUM"
 [ -n "$SUM" ] || die "could not read the input checksum"
 
 note "wall meter"
@@ -181,17 +203,21 @@ echo "Start your wall power meter logging now (at least one sample per second),"
 echo "with its clock set correctly: each run's start and end times are recorded."
 if [ -t 0 ]; then read -r -p "Press Enter when it is logging... " _; fi
 
-remount() {
-    # Unmounting drops the volume's cached pages, so every run reads cold input.
-    diskutil unmount "$VOL" >/dev/null || die "cannot unmount $VOL (close anything using it)"
-    diskutil mount "$DEV" >/dev/null || die "cannot remount $DEV"
-    [ -f "$INPUT" ] || die "$VOL came back at a different path"
+make_cold() {
+    if [ "$COLD" = purge ]; then
+        sync
+        sudo -n purge || die "sudo purge failed"
+    else
+        diskutil unmount "$MOUNT" >/dev/null || die "cannot unmount $MOUNT (close anything using it)"
+        diskutil mount "$DEV" >/dev/null || die "cannot remount $DEV"
+        [ -f "$INPUT" ] || die "$MOUNT came back at a different path"
+    fi
 }
 
 for run in $(seq 1 "$RUNS"); do
     note "run $run of $RUNS"
     rm -f "$OUTPUT"
-    remount
+    make_cold
     sleep 10   # Let the disks settle; also leaves an idle gap in the meter log.
     start=$(now)
     if ! "$ROOT/intsort" joulesort "${SORT_FLAGS[@]}" "$INPUT" "$OUTPUT" 2> "$OUT/run-$run.log"; then
