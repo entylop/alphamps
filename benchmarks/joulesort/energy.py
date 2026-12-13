@@ -7,6 +7,7 @@ are checked with valsort against the gensort checksum.
 Suites
   uncached  default cached I/O vs. --uncached-input/-spills/-output (ABBA order)
   roofline  copy-only storage floor (cached and uncached) plus the uncached sort
+  base      the default cached sort alone (for example on a skewed input)
 
 Energy (optional): start powermetrics in another terminal before the harness,
 for example
@@ -155,7 +156,7 @@ def summarize(lines):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("suite", choices=["uncached", "roofline"])
+    parser.add_argument("suite", choices=["uncached", "roofline", "base"])
     parser.add_argument("input", type=Path)
     parser.add_argument("--checksum", required=True, help="hex checksum from gensort -c")
     parser.add_argument("--valsort", default="valsort")
@@ -181,8 +182,8 @@ def main():
         parser.error("supply a hexadecimal input checksum and an executable valsort")
     if args.powermetrics_log and not args.powermetrics_log.exists():
         parser.error("start powermetrics first; its log file does not exist yet")
-    names = ("base", "uncached") if args.suite == "uncached" else \
-        ("roofline-cached", "roofline-uncached", "uncached")
+    names = {"uncached": ("base", "uncached"), "base": ("base",),
+             "roofline": ("roofline-cached", "roofline-uncached", "uncached")}[args.suite]
     orders = [names, names[::-1], names[::-1], names]
     lines = []
     with tempfile.TemporaryDirectory() as tmp:
