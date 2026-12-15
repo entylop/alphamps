@@ -52,6 +52,12 @@ RANGES=(--ranges 128)
 [ "$MEM_MIB" -lt 11264 ] && RANGES=()
 SORT_FLAGS=(--threads "$PCORES" --memory-mib "$MEM_MIB" ${RANGES[@]+"${RANGES[@]}"}
             --block-mib 16 --spill-buffer-mib 128 --full-sync --stats)
+# Extra intsort flags for experiments, e.g.
+#   JOULE_EXTRA_FLAGS="--uncached-spills --uncached-output --spill-writers 4" bash run_m6.sh full ...
+if [ -n "${JOULE_EXTRA_FLAGS:-}" ]; then
+    # shellcheck disable=SC2206
+    SORT_FLAGS+=(${JOULE_EXTRA_FLAGS})
+fi
 
 mkdir -p "$OUT" "$WORK"
 exec > >(tee -a "$OUT/console.log") 2>&1

@@ -1,8 +1,15 @@
 #include "joulesort.h"
 #include "radix_sort.h"
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <future>
+#include <mutex>
+#include <thread>
+#include <vector>
 #include <iostream>
 #include <exception>
 #include <cstdlib>
@@ -63,6 +70,15 @@ void check_space(const Path& directory, uint64_t required) {
         throw std::runtime_error("insufficient space on " + directory.string() +
             ": need at least " + std::to_string(required) + " free bytes, have " +
             std::to_string(available));
+}
+struct Cpu {
+    double user = 0, sys = 0;
+};
+Cpu cpu_now() {
+    struct rusage usage{};
+    getrusage(RUSAGE_SELF, &usage);
+    const auto seconds = [](const timeval& t) { return t.tv_sec + t.tv_usec * 1e-6; };
+    return {seconds(usage.ru_utime), seconds(usage.ru_stime)};
 }
 size_t spill_file_limit() {
     struct rlimit limit{};
@@ -263,25 +279,152 @@ class Sorter {
     uint64_t input_punched_ = 0;
     bool warned_unaligned_spills_ = false;
 
-    size_t next_part_ = 0;
-    // Holds one block plus an unaligned carry from the previous leaf, so every
-    // output write except the last starts and ends on a 16 KiB boundary.
-    Records output_buffer_;
+    std::atomic<size_t> next_part_{0};
+    Cpu start_cpu_ = cpu_now(), partition_cpu_;
+    double io_write_s_ = 0;
+
+    // Leaf arrays. Slot 1 only holds a leaf that is being prefetched. Without
+    // buffer reuse the arrays are released after every leaf.
+    struct LeafBuffer {
+        Records records;
+        size_t capacity = 0;
+    };
+    LeafBuffer leaf_[2];
+    std::unique_ptr<Entry[]> entries_;
+    size_t entries_capacity_ = 0;
+
+    bool reuse_buffers() const { return tuning_.reuse_leaf_buffers || tuning_.prefetch_leaves; }
+    Record* leaf_buffer(unsigned slot, size_t count) {
+        auto& buffer = leaf_[slot];
+        if (buffer.capacity < count) {
+            // Free first so growth never holds both arrays at once.
+            buffer.records.reset();
+            buffer.capacity = 0;
+            buffer.records = allocate_records(count);
+            buffer.capacity = count;
+        }
+        return buffer.records.get();
+    }
+    Entry* entry_buffer(size_t count) {
+        if (entries_capacity_ < count) {
+            entries_.reset();
+            entries_capacity_ = 0;
+            entries_ = std::make_unique_for_overwrite<Entry[]>(count);
+            entries_capacity_ = count;
+        }
+        return entries_.get();
+    }
+
+    // Output blocks. Each holds one block plus an unaligned carry from the
+    // previous leaf, so every output write except the last starts and ends on a
+    // 16 KiB boundary. Synchronous mode uses one block; --async-output rotates
+    // through three so a writer thread can drain finished blocks.
+    std::vector<Records> output_slots_;
+    size_t output_slot_ = 0;
     size_t output_used_ = 0;
     uint64_t output_offset_ = 0;
+    Record* out_data() { return output_slots_[output_slot_].get(); }
+
+    struct WriteJob {
+        size_t slot, count;
+    };
+    std::mutex write_mutex_;
+    std::condition_variable write_changed_;
+    std::deque<WriteJob> write_jobs_;
+    std::vector<bool> slot_busy_;
+    bool write_stop_ = false;
+    std::exception_ptr write_error_;
+    std::thread writer_;
+
+    void writer_loop() {
+        std::unique_lock lock(write_mutex_);
+        for (;;) {
+            write_changed_.wait(lock, [&] { return !write_jobs_.empty() || write_stop_; });
+            if (write_jobs_.empty()) return;
+            const auto job = write_jobs_.front();
+            write_jobs_.pop_front();
+            lock.unlock();
+            std::exception_ptr error;
+            try {
+                if (output_offset_ % io_align) ++misaligned_output_writes_;
+                const auto start = Clock::now();
+                output_.write_records(output_slots_[job.slot].get(), job.count);
+                io_write_s_ += seconds_since(start);
+                output_offset_ += job.count * sizeof(Record);
+            } catch (...) {
+                error = std::current_exception();
+            }
+            lock.lock();
+            slot_busy_[job.slot] = false;
+            if (error) {
+                write_error_ = error;
+                write_jobs_.clear();
+                slot_busy_.assign(slot_busy_.size(), false);
+            }
+            write_changed_.notify_all();
+            if (error) return;
+        }
+    }
+
+    // Stop the writer after it finishes every queued block.
+    void stop_writer(bool rethrow) {
+        if (writer_.joinable()) {
+            {
+                std::lock_guard lock(write_mutex_);
+                write_stop_ = true;
+            }
+            write_changed_.notify_all();
+            const auto start = Clock::now();
+            writer_.join();
+            if (rethrow) write_s_ += seconds_since(start);
+        }
+        if (rethrow && write_error_) std::rethrow_exception(write_error_);
+    }
 
     void write_output(bool last) {
         size_t n = output_used_;
         if (!last) n -= n % aligned_records;
         if (!n) return;
-        if (output_offset_ % io_align) ++misaligned_output_writes_;
-        const auto start = Clock::now();
-        output_.write_records(output_buffer_.get(), n);
-        write_s_ += seconds_since(start);
-        output_offset_ += n * sizeof(Record);
-        output_used_ -= n;
-        if (output_used_)
-            std::memmove(output_buffer_.get(), output_buffer_.get() + n, output_used_ * sizeof(Record));
+        if (!tuning_.async_output) {
+            if (output_offset_ % io_align) ++misaligned_output_writes_;
+            const auto start = Clock::now();
+            output_.write_records(out_data(), n);
+            const double elapsed = seconds_since(start);
+            write_s_ += elapsed;
+            io_write_s_ += elapsed;
+            output_offset_ += n * sizeof(Record);
+            output_used_ -= n;
+            if (output_used_)
+                std::memmove(out_data(), out_data() + n, output_used_ * sizeof(Record));
+            return;
+        }
+        if (!writer_.joinable()) writer_ = std::thread([this] { writer_loop(); });
+        const size_t tail = output_used_ - n;
+        const size_t old_slot = output_slot_;
+        const size_t next_slot = (old_slot + 1) % output_slots_.size();
+        {
+            // Queue this block, then wait only if the next one is still being written.
+            const auto start = Clock::now();
+            std::unique_lock lock(write_mutex_);
+            if (write_error_) std::rethrow_exception(write_error_);
+            slot_busy_[old_slot] = true;
+            write_jobs_.push_back({old_slot, n});
+            write_changed_.notify_all();
+            write_changed_.wait(lock, [&] { return !slot_busy_[next_slot] || write_error_; });
+            if (write_error_) std::rethrow_exception(write_error_);
+            write_s_ += seconds_since(start);
+        }
+        // The writer reads only the first n records, so the carried tail is safe to copy.
+        if (tail)
+            std::memcpy(output_slots_[next_slot].get(), output_slots_[old_slot].get() + n,
+                        tail * sizeof(Record));
+        output_slot_ = next_slot;
+        output_used_ = tail;
+    }
+
+    void load_leaf(File& input, size_t count, unsigned slot) {
+        input.read_records(leaf_buffer(slot, count), count);
+        input.finish();
     }
 
     void sort_leaf(File& input, size_t count, unsigned prefix) {
@@ -289,13 +432,15 @@ class Sorter {
             input.finish();
             return;
         }
-        auto start = Clock::now();
-        auto records = allocate_records(count);
-        input.read_records(records.get(), count);
-        input.finish();
-
+        const auto start = Clock::now();
+        load_leaf(input, count, 0);
         read_s_ += seconds_since(start);
-        start = Clock::now();
+        sort_loaded(0, count, prefix);
+    }
+
+    void sort_loaded(unsigned slot, size_t count, unsigned prefix) {
+        const Record* records = leaf_[slot].records.get();
+        auto start = Clock::now();
         const auto workers = std::min<size_t>(workers_, (count + io_records - 1) / io_records);
         const unsigned key_byte = prefix;
         std::vector<Histogram> cursors(workers);
@@ -316,7 +461,7 @@ class Sorter {
             }
         }
         bounds.back() = offset;
-        auto entries = std::make_unique_for_overwrite<Entry[]>(count);
+        Entry* entries = entry_buffer(count);
         intsort::parallel_for(workers, [&](size_t worker) {
             auto& cursor = cursors[worker];
             for (size_t i = count * worker / workers; i < count * (worker + 1) / workers; ++i)
@@ -328,7 +473,7 @@ class Sorter {
             for (size_t bucket = next++; bucket < 256; bucket = next++) {
                 const size_t begin = bounds[bucket];
                 const size_t length = bounds[bucket + 1] - begin;
-                if (length > 1) sort_entries(entries.get() + begin, length, key_byte + 1);
+                if (length > 1) sort_entries(entries + begin, length, key_byte + 1);
             }
         });
         sort_s_ += seconds_since(start);
@@ -338,7 +483,7 @@ class Sorter {
             constexpr size_t min_gather_records = 8192;
             const auto gather_workers = std::min<size_t>(tuning_.gather_workers, (length + min_gather_records - 1) /
                                                           min_gather_records);
-            Record* destination = output_buffer_.get() + output_used_;
+            Record* destination = out_data() + output_used_;
             intsort::parallel_for(gather_workers, [&](size_t worker) {
                 for (size_t i = length * worker / gather_workers;
                      i < length * (worker + 1) / gather_workers; ++i)
@@ -347,6 +492,11 @@ class Sorter {
             gather_s_ += seconds_since(start);
             output_used_ += length;
             write_output(false);
+        }
+        if (!reuse_buffers()) {
+            leaf_[slot] = LeafBuffer{};
+            entries_.reset();
+            entries_capacity_ = 0;
         }
     }
 
@@ -453,49 +603,74 @@ class Sorter {
         };
 
         const size_t open_spill_limit = spill_file_limit();
-        size_t open_spills = 0;
-        auto flush = [&](Partition& part) {
+        std::atomic<size_t> open_spills{0};
+        // Spill writers own disjoint ranges (r % writers), so each range's file,
+        // buffer and counters are touched by one thread. Counters are kept per
+        // writer and summed once the split is done.
+        struct SpillStats {
+            uint64_t writes = 0, reopens = 0, misaligned = 0, copies = 0;
+            double copy_s = 0, flush_s = 0;
+        };
+        const size_t writers = std::clamp<size_t>(tuning_.spill_writers, 1, ranges);
+        std::vector<SpillStats> spill_stats(writers);
+        auto flush = [&](Partition& part, SpillStats& stats) {
             if (!part.used) return;
             const auto start = tuning_.stats ? Clock::now() : Clock::time_point{};
-            part.flush(tuning_.uncached_spills, spill_writes_, append_reopens_,
-                       misaligned_spill_writes_);
-            if (tuning_.stats) spill_flush_s_ += seconds_since(start);
+            part.flush(tuning_.uncached_spills, stats.writes, stats.reopens, stats.misaligned);
+            if (tuning_.stats) stats.flush_s += seconds_since(start);
+        };
+        auto drain_range = [&](size_t r, SpillStats& stats) {
+            size_t i = r ? pending.ends[r - 1] : 0;
+            const size_t begin = pending.ends[r];
+            if (i == begin) return;
+            auto& part = parts[r];
+            if (!part.count) {
+                part.path = scratch_ / std::to_string(next_part_++);
+                part.file.emplace(open(part.path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600));
+                part.file->configure_cache(tuning_.uncached_spills);
+                if (open_spills++ >= open_spill_limit) {
+                    part.file->finish();
+                    part.file.reset();
+                }
+                part.buffer = allocate_records(capacity);
+                std::memcpy(part.first.data(), pending.records[i].data(), part.first.size());
+            }
+            const unsigned known = two_bytes ? prefix : prefix + 1;
+            for (size_t j = i; j < begin && part.common_prefix > known; ++j)
+                part.observe(pending.records[j], known);
+            part.count += begin - i;
+            while (i < begin) {
+                const auto n = std::min(begin - i, capacity - part.used);
+                const auto start = tuning_.stats ? Clock::now() : Clock::time_point{};
+                std::copy_n(pending.records.get() + i, n, part.buffer.get() + part.used);
+                if (tuning_.stats) {
+                    stats.copy_s += seconds_since(start);
+                    ++stats.copies;
+                }
+                i += n;
+                part.used += n;
+                if (part.used == capacity) flush(part, stats);
+            }
         };
         auto drain = [&] {
-            for (size_t r = 0, begin = 0; r < ranges; ++r) {
-                size_t i = begin;
-                begin = pending.ends[r];
-                if (i == begin) continue;
-                auto& part = parts[r];
-                if (!part.count) {
-                    part.path = scratch_ / std::to_string(next_part_++);
-                    part.file.emplace(open(part.path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600));
-                    part.file->configure_cache(tuning_.uncached_spills);
-                    if (open_spills < open_spill_limit) ++open_spills;
-                    else {
-                        part.file->finish();
-                        part.file.reset();
-                    }
-                    part.buffer = allocate_records(capacity);
-                    std::memcpy(part.first.data(), pending.records[i].data(), part.first.size());
-                }
-                const unsigned known = two_bytes ? prefix : prefix + 1;
-                for (size_t j = i; j < begin && part.common_prefix > known; ++j)
-                    part.observe(pending.records[j], known);
-                part.count += begin - i;
-                while (i < begin) {
-                    const auto n = std::min(begin - i, capacity - part.used);
-                    const auto start = tuning_.stats ? Clock::now() : Clock::time_point{};
-                    std::copy_n(pending.records.get() + i, n, part.buffer.get() + part.used);
-                    if (tuning_.stats) {
-                        spill_copy_s_ += seconds_since(start);
-                        ++spill_copies_;
-                    }
-                    i += n;
-                    part.used += n;
-                    if (part.used == capacity) flush(part);
-                }
+            if (writers == 1) {
+                for (size_t r = 0; r < ranges; ++r) drain_range(r, spill_stats[0]);
+                return;
             }
+            // Plain threads rather than GCD: these tasks block in write(), and the
+            // classifier is already using the GCD pool.
+            std::vector<std::exception_ptr> errors(writers);
+            auto run = [&](size_t w) {
+                try {
+                    for (size_t r = w; r < ranges; r += writers) drain_range(r, spill_stats[w]);
+                } catch (...) { errors[w] = std::current_exception(); }
+            };
+            std::vector<std::thread> threads;
+            threads.reserve(writers - 1);
+            for (size_t w = 1; w < writers; ++w) threads.emplace_back(run, w);
+            run(0);
+            for (auto& thread : threads) thread.join();
+            for (auto& error : errors) if (error) std::rethrow_exception(error);
         };
 
         // The writer consumes the previous block in input order while the
@@ -545,10 +720,18 @@ class Sorter {
             input_punched_ += read_bytes - punched;
         }
         for (auto& part : parts) {
-            flush(part);
+            flush(part, spill_stats[0]);
             if (part.file) part.file->finish();
             part.file.reset();
             part.buffer.reset();
+        }
+        for (const auto& stats : spill_stats) {
+            spill_writes_ += stats.writes;
+            append_reopens_ += stats.reopens;
+            misaligned_spill_writes_ += stats.misaligned;
+            spill_copies_ += stats.copies;
+            spill_copy_s_ += stats.copy_s;
+            spill_flush_s_ += stats.flush_s;
         }
     }
 
@@ -558,12 +741,21 @@ public:
           leaf_records_(std::min<size_t>(UINT32_MAX, memory_bytes / (sizeof(Record) + sizeof(Entry)))),
           workers_(workers ? workers : intsort::default_workers()),
           tuning_(tuning), block_records_(block_records_for(tuning.block_mib)),
-          output_buffer_(allocate_records(block_records_ + aligned_records)) {
+          slot_busy_(tuning.async_output ? 3 : 1, false) {
+        for (size_t i = 0; i < slot_busy_.size(); ++i)
+            output_slots_.push_back(allocate_records(block_records_ + aligned_records));
         if (!tuning_.partition_workers) tuning_.partition_workers = workers_;
         if (!tuning_.gather_workers) tuning_.gather_workers = workers_;
     }
 
+    ~Sorter() { stop_writer(false); }
+    Sorter(const Sorter&) = delete;
+    Sorter& operator=(const Sorter&) = delete;
+
     void report(double sync_s) const {
+        const auto total = cpu_now();
+        const double leaf_user = total.user - start_cpu_.user - partition_cpu_.user;
+        const double leaf_sys = total.sys - start_cpu_.sys - partition_cpu_.sys;
         std::cerr << "spill_bytes=" << spilled_ << " max_partition_depth=" << depth_
                   << " spill_writes=" << spill_writes_
                   << " mean_spill_write_bytes=" << (spill_writes_ ? spilled_ / spill_writes_ : 0)
@@ -574,14 +766,20 @@ public:
                   << " classifier_wait_s=" << classifier_wait_s_ << " writer_wait_s=" << writer_wait_s_
                   << " partition_s=" << partition_s_ << " leaf_read_s=" << read_s_
                   << " leaf_sort_s=" << sort_s_ << " gather_s=" << gather_s_
-                  << " output_write_s=" << write_s_ << " fsync_s=" << sync_s
+                  << " output_write_s=" << write_s_ << " output_io_s=" << io_write_s_
+                  << " partition_user_s=" << partition_cpu_.user << " partition_sys_s=" << partition_cpu_.sys
+                  << " leaf_user_s=" << leaf_user << " leaf_sys_s=" << leaf_sys
+                  << " fsync_s=" << sync_s
                   << " misaligned_output_writes=" << misaligned_output_writes_
                   << " misaligned_spill_writes=" << misaligned_spill_writes_
                   << " input_punched_bytes=" << input_punched_ << '\n';
     }
 
     // Write the final partial block; call once after the top-level sort.
-    void finish() { write_output(true); }
+    void finish() {
+        write_output(true);
+        stop_writer(true);
+    }
     uint64_t input_punched() const { return input_punched_; }
 
     void sort(File& input, uint64_t count, unsigned prefix, unsigned depth = 0) {
@@ -589,7 +787,7 @@ public:
             while (count) {
                 const size_t length = std::min<uint64_t>(count, block_records_);
                 const auto start = Clock::now();
-                input.read_records(output_buffer_.get() + output_used_, length);
+                input.read_records(out_data() + output_used_, length);
                 read_s_ += seconds_since(start);
                 output_used_ += length;
                 write_output(false);
@@ -607,19 +805,65 @@ public:
             const size_t ranges = two_bytes ? (tuning_.ranges ? tuning_.ranges : target) : 256;
             std::vector<Partition> partitions(ranges);
             auto start = Clock::now();
+            const auto cpu_before = cpu_now();
             split(input, count, prefix, two_bytes, partitions,
                   depth == 0 && tuning_.consume_input);
+            const auto cpu_after = cpu_now();
+            partition_cpu_.user += cpu_after.user - cpu_before.user;
+            partition_cpu_.sys += cpu_after.sys - cpu_before.sys;
             partition_s_ += seconds_since(start);
             depth_ = std::max(depth_, depth + 1);
             spilled_ += count * sizeof(Record);
             input.finish();
-            for (auto& part : partitions) {
-                if (!part.count) continue;
-                File child(open(part.path.c_str(), O_RDONLY));
-                child.configure_cache(tuning_.uncached_spills);
+            auto open_part = [&](const Partition& part) {
+                auto file = std::make_unique<File>(open(part.path.c_str(), O_RDONLY));
+                file->configure_cache(tuning_.uncached_spills);
                 // The open descriptor keeps the data until this partition is consumed.
                 std::filesystem::remove(part.path);
-                sort(child, part.count, part.common_prefix, depth + 1);
+                return file;
+            };
+            // With --prefetch-leaves the next leaf is read into the other leaf
+            // slot while this one is sorted and written.
+            std::future<void> prefetch;
+            size_t prefetched = SIZE_MAX;
+            unsigned slot = 0;
+            for (size_t i = 0; i < partitions.size(); ++i) {
+                const auto& part = partitions[i];
+                if (!part.count) continue;
+                const bool leaf = part.common_prefix != Key{}.size() && part.count <= leaf_records_;
+                if (!tuning_.prefetch_leaves || !leaf) {
+                    auto child = open_part(part);
+                    sort(*child, part.count, part.common_prefix, depth + 1);
+                    continue;
+                }
+                auto read_start = Clock::now();
+                if (prefetched == i) {
+                    prefetch.get();
+                    prefetched = SIZE_MAX;
+                } else {
+                    auto child = open_part(part);
+                    load_leaf(*child, part.count, slot);
+                }
+                read_s_ += seconds_since(read_start);
+                size_t next = i + 1;
+                while (next < partitions.size() && !partitions[next].count) ++next;
+                if (workers_ > 1 && next < partitions.size()) {
+                    const auto& following = partitions[next];
+                    // Prefetch only when the next leaf's records fit in the memory this
+                    // leaf leaves unused, so the leaf budget still bounds the total.
+                    const auto slack = (leaf_records_ - part.count) * (sizeof(Record) + sizeof(Entry));
+                    if (following.common_prefix < Key{}.size() && following.count <= leaf_records_ &&
+                        following.count <= slack / sizeof(Record)) {
+                        prefetched = next;
+                        prefetch = std::async(std::launch::async,
+                                              [this, &open_part, &following, other = slot ^ 1u] {
+                            auto child = open_part(following);
+                            load_leaf(*child, following.count, other);
+                        });
+                    }
+                }
+                sort_loaded(slot, part.count, part.common_prefix);
+                slot ^= 1u;
             }
         }
     }
