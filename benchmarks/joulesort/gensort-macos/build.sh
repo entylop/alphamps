@@ -1,52 +1,31 @@
 #!/bin/sh
-# Build gensort and valsort 1.5 on macOS.
+# Build the vendored gensort and valsort 1.5 (src/gensort-1.5), patched to
+# build on macOS, and check that they agree on a small file.
 #
-# Usage: build.sh SOURCE
-#   SOURCE is the gensort 1.5 source tarball (gensort-1.5.tar.gz) or the
-#   directory it extracts to. Download it from https://www.ordinal.com/gensort.html
-#
-# The upstream sources assume Linux. This script makes three edits, each safe
-# to apply more than once, then runs make:
-#   1. sump.c: define O_DIRECT as 0 (macOS has no O_DIRECT; files are simply
-#      opened without the direct-I/O hint).
-#   2. sump.c: use the XSI strerror_r, which returns int on macOS, then return
-#      the message buffer.
-#   3. Makefile: drop -lrt (on macOS those functions are in libc).
+# Usage: build.sh [INSTALL_DIR]
+#   With INSTALL_DIR, copy gensort and valsort there (for example /usr/local/bin).
 set -eu
 
-if [ $# -ne 1 ]; then
-    echo "usage: $0 gensort-1.5.tar.gz | gensort-1.5/" >&2
-    exit 2
-fi
+here=$(cd "$(dirname "$0")" && pwd)
+src="$here/src/gensort-1.5"
+make -C "$src"
 
-source=$1
-if [ -f "$source" ]; then
-    work=$(dirname "$source")
-    tar xzf "$source" -C "$work"
-    dir="$work/gensort-1.5"
-else
-    dir=$source
-fi
-if [ ! -f "$dir/sump.c" ] || [ ! -f "$dir/Makefile" ]; then
-    echo "error: $dir does not look like the gensort 1.5 sources" >&2
-    exit 1
-fi
-
-cd "$dir"
-if ! grep -q '^#define O_DIRECT 0$' sump.c; then
-    perl -0pi -e 's/^/#ifndef O_DIRECT\n#define O_DIRECT 0\n#endif\n/' sump.c
-fi
-perl -pi -e 's/return \(strerror_r\(error, err_buf, err_buf_size\)\);/strerror_r(error, err_buf, err_buf_size); return err_buf;/' sump.c
-perl -pi -e 's/\s*-lrt\b//g' Makefile
-
-make
-
-# Quick self-check: valsort must accept a small generated file.
+# Self-check: valsort must count every record and report the checksum gensort
+# printed. valsort also reports the file as unordered, which is expected here.
 check=$(mktemp -d)
 trap 'rm -rf "$check"' EXIT
-./gensort -a -c 1000 "$check/check.dat" 2> "$check/gensort.txt"
-./valsort "$check/check.dat" > "$check/valsort.txt" 2>&1
-echo
-echo "gensort and valsort built in $(pwd)"
-echo "self-check: gensort checksum $(cat "$check/gensort.txt"), valsort:"
-cat "$check/valsort.txt"
+"$src/gensort" -a -c 1000 "$check/check.dat" 2> "$check/gensort.txt"
+"$src/valsort" "$check/check.dat" > "$check/valsort.txt" 2>&1 || true
+expected=$(tr -d '[:space:]' < "$check/gensort.txt")
+if ! grep -q "^Records: 1000$" "$check/valsort.txt" ||
+   ! grep -q "^Checksum: $expected$" "$check/valsort.txt"; then
+    echo "error: gensort/valsort self-check failed" >&2
+    cat "$check/valsort.txt" >&2
+    exit 1
+fi
+echo "gensort and valsort built in $src (self-check passed)"
+
+if [ $# -ge 1 ]; then
+    cp "$src/gensort" "$src/valsort" "$1"/
+    echo "installed to $1"
+fi

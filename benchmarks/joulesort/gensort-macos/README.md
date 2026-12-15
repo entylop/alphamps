@@ -1,24 +1,23 @@
-# Building gensort and valsort on macOS
+# gensort and valsort for macOS
 
-The [gensort 1.5 sources](https://www.ordinal.com/gensort.html) assume Linux and
-do not build on macOS as shipped:
+`src/gensort-1.5` holds the [gensort 1.5 sources](https://www.ordinal.com/gensort.html)
+from Ordinal Technology, distributed under the GNU General Public License
+version 2 (`src/gensort-1.5/gpl-2.0.txt`). They are modified to build on macOS.
 
-| Error | Cause | Fix applied by `build.sh` |
-| --- | --- | --- |
-| `use of undeclared identifier 'O_DIRECT'` in `sump.c` | macOS has no `O_DIRECT` | Define it as 0, so files open without the direct-I/O hint |
-| `incompatible integer to pointer conversion` at `strerror_r` in `sump.c` | macOS `strerror_r` returns `int`, not a string | Call it, then return the message buffer |
-| `ld: library 'rt' not found` | `librt` is Linux-only | Remove `-lrt` from the Makefile |
-
-Download `gensort-1.5.tar.gz` from the page above, then:
+Build them, run a self-check, and optionally install them:
 
 ```sh
-benchmarks/joulesort/gensort-macos/build.sh ~/Downloads/gensort-1.5.tar.gz
+benchmarks/joulesort/gensort-macos/build.sh             # build in place
+benchmarks/joulesort/gensort-macos/build.sh /usr/local/bin   # and install
 ```
 
-You can also pass an already extracted `gensort-1.5` directory. The edits are
-safe to apply more than once, so a directory you already patched by hand works.
-The script builds `gensort` and `valsort` in that directory and runs a
-1,000-record self-check. Copy them to a directory on your `PATH`, for example
-`/usr/local/bin`.
+## Changes from the upstream 1.5 release
 
-The upstream sources are not included in this repository; only the build fixes are.
+| File | Upstream problem on macOS | Change |
+| --- | --- | --- |
+| `sump.c` | `O_DIRECT` is undefined | Define it as 0 when missing, so files open without the direct-I/O hint |
+| `sump.c` | `strerror_r` returns `int`, not a string | `get_error_msg()` uses the macOS form on `__APPLE__` and the original elsewhere |
+| `sump.c` | Three error messages pass the `strerror_r` result to `%s` | Use `get_error_msg()` instead; on macOS these error paths would otherwise crash |
+| `Makefile` | `ld: library 'rt' not found` | Remove `-lrt`; on macOS those functions are in libc |
+
+The modified files carry a notice at the top. The sources still build on Linux.

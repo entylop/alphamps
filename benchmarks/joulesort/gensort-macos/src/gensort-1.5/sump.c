@@ -1,3 +1,10 @@
+/* Modified for the alphamps repository (December 2026) to build on macOS:
+ *   - define O_DIRECT as 0 where the platform lacks it (macOS);
+ *   - get_error_msg() uses the XSI strerror_r on macOS;
+ *   - three error messages use get_error_msg() instead of the GNU
+ *     strerror_r return value.
+ * See ../../README.md. Distributed under the GNU GPL version 2 (gpl-2.0.txt).
+ */
 #ifndef O_DIRECT
 #define O_DIRECT 0
 #endif
@@ -581,7 +588,13 @@ static char *get_error_msg(int error, char *err_buf, size_t err_buf_size)
 #else
     if (error == 0)  /* if no error specified, get last error */
         error = errno;
-    strerror_r(error, err_buf, err_buf_size); return err_buf;
+#if defined(__APPLE__)
+    /* macOS has the XSI strerror_r, which returns int and fills err_buf. */
+    strerror_r(error, err_buf, err_buf_size);
+    return (err_buf);
+#else
+    return (strerror_r(error, err_buf, err_buf_size));
+#endif
 #endif    
 }
 
@@ -2108,7 +2121,7 @@ static void *file_writer_direct(void *arg)
     {
         sp_raise_error(sp, SP_MEM_ALLOC_ERROR,
                        "mmap() failure: %s\n",
-                       strerror_r(errno, err_buf, sizeof(err_buf)));
+                       get_error_msg(errno, err_buf, sizeof(err_buf)));
         sp_dst->error_code = SP_MEM_ALLOC_ERROR;
         return NULL;
     }
@@ -2297,7 +2310,7 @@ static void *file_writer_direct(void *arg)
             sp_raise_error(sp, SP_FILE_WRITE_ERROR,
                            "%s: remainder open() return failure: %s\n",
                            sp_dst->fname,
-                           strerror_r(errno, err_buf, sizeof(err_buf)));
+                           get_error_msg(errno, err_buf, sizeof(err_buf)));
         }
         else
         {
@@ -2311,7 +2324,7 @@ static void *file_writer_direct(void *arg)
                                "offset: %lld, "
                                "returned size %d != requested size: %lld\n",
                                sp_dst->fname,
-                               strerror_r(errno, err_buf, sizeof(err_buf)),
+                               get_error_msg(errno, err_buf, sizeof(err_buf)),
                                file_write_offset, ret, remainder_size);
             }
             else
