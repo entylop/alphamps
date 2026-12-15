@@ -9,6 +9,8 @@
 \usepackage{tikz}
 \usetikzlibrary{positioning}
 \usepackage{caption}
+\usepackage{float}
+\setlength{\emergencystretch}{2em}
 \usepackage{titlesec}
 \usepackage[hidelinks]{hyperref}
 
@@ -149,13 +151,42 @@ Range and entry buffers are allocated once and reused, which avoids repeated pag
 terabyte of fresh memory.
 
 \section{Apple Silicon Specifics}
-Three properties of the platform shape the implementation. First, Apple silicon pairs performance
-cores with slower efficiency cores. The sort starts one worker per performance core, read from
-\texttt{hw.perflevel0.physicalcpu}, because each parallel stage finishes only when its slowest worker
-does. Second, parallel loops are dispatched through Grand Central Dispatch at user-initiated priority
-rather than on pinned threads, which leaves macOS free to place and rebalance work across both core
-types. Third, memory pages are 16\,KiB rather than 4\,KiB, which sets the alignment rules of the
-uncached I/O described next. The sort uses neither the GPU nor hand-written SIMD code.
+Several properties of Apple silicon shape the implementation. The sort uses neither the GPU nor
+hand-written SIMD code; the gains come from fitting the work to the cores, the memory system and the
+storage.
+
+\subsection{Asymmetric cores}
+Apple silicon pairs performance cores with slower efficiency cores. Every parallel stage of the sort
+ends when its slowest worker finishes, so splitting work evenly across both core types would leave the
+performance cores waiting on the efficiency cores. The sort therefore starts one worker per
+performance core, read from \texttt{hw.perflevel0.physicalcpu}. Parallel loops are dispatched with
+Grand Central Dispatch (\texttt{dispatch\_apply}) at user-initiated priority rather than on pinned
+threads, which leaves macOS free to place and rebalance them. Within a range, workers claim radix
+buckets from a shared atomic counter, so a worker that is descheduled or slowed simply claims fewer
+buckets instead of delaying the others.
+
+\subsection{Memory system}
+Apple silicon uses 128-byte cache lines and 16\,KiB pages, twice and four times the sizes common on
+x86. A 16-byte sort entry packs eight to a cache line, so the radix passes touch far less memory than
+moving 100-byte records would. A record spans at most two cache lines, which bounds the cost of each
+random read in the final gather. The two-byte radix histogram (65,536 eight-byte counters, 512\,KiB per
+worker) fits in the large L2 cache shared by a performance cluster, so the wider first digit adds
+little cache pressure.
+
+The large pages also make allocation costs visible: each first touch of a 16\,KiB page faults and
+zero-fills it. Allocating range and entry arrays once and reusing them across all ranges removes those
+faults from the second pass. The gather and the radix scatter are bound by memory bandwidth rather than
+computation, so they benefit directly from the high bandwidth of the unified memory.
+
+\subsection{Storage}
+Apple silicon Macs attach their internal SSD to a storage controller inside the chip, separate from
+the Thunderbolt or USB path used by the external drives. alphamps places the temporary files there, so
+each pass splits its traffic across two independent paths: the first pass reads the external volume
+and writes the internal SSD, and the second pass does the reverse. Each device therefore streams
+mostly in one direction per pass. macOS also provides two file controls the sort relies on:
+\texttt{F\_NOCACHE} for uncached transfers, and \texttt{F\_FULLFSYNC}, needed because a plain
+\texttt{fsync} on macOS does not force the drive to flush its write cache. Both are described in the
+next section.
 
 \section{I/O Efficiency}
 A 1\,TB sort cannot benefit from the file cache, so spill and output files are opened with macOS
@@ -180,7 +211,7 @@ valsort out
 \end{lstlisting}
 
 \section{Results}
-\begin{table}[h]
+\begin{table}[H]
 \centering
 \caption{Five consecutive 1\,TB runs.}
 \small
