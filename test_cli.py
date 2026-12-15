@@ -107,6 +107,29 @@ with tempfile.TemporaryDirectory() as directory:
         assert output.read_bytes() == expected
         output.unlink()
 
+    # The opt-in pipeline features must not change the output, including on the
+    # recursive-spill and oversized-bucket paths above.
+    for extra in (["--reuse-leaf-buffers"], ["--spill-writers", 3], ["--prefetch-leaves"],
+                  ["--async-output"],
+                  ["--spill-writers", 4, "--prefetch-leaves", "--async-output"]):
+        for budget in (1, 8):
+            result = run("joulesort", "--threads", 2, "--memory-mib", budget, "--block-mib", 1,
+                         "--spill-buffer-mib", 1, "--stats", *extra, source, output)
+            fields = dict(token.split("=", 1) for token in result.stderr.decode().split() if "=" in token)
+            assert output.read_bytes() == expected, extra
+            assert int(fields["misaligned_output_writes"]) == 0
+            assert float(fields["output_io_s"]) >= 0
+            output.unlink()
+    # Spill writers share the descriptor budget; reopened appends must still work.
+    result = run("joulesort", "--threads", 2, "--memory-mib", 1, "--block-mib", 1,
+                 "--spill-buffer-mib", 1, "--ranges", 129, "--spill-writers", 3,
+                 "--prefetch-leaves", "--async-output", "--stats", source, output,
+                 preexec_fn=limit_descriptors)
+    fields = dict(token.split("=", 1) for token in result.stderr.decode().split() if "=" in token)
+    assert output.read_bytes() == expected
+    assert int(fields["spill_append_reopens"]) > 0
+    output.unlink()
+
     # --consume-input frees the input while spilling and leaves it empty.
     consumed = root / "consumed"
     consumed.write_bytes(raw)

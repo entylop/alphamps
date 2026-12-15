@@ -42,6 +42,10 @@ void usage() {
         "  --gather-threads N     Gather workers (default: inherit --threads)\n"
         "  --block-mib N          Partition and gather block size (1..256, default: 8)\n"
         "  --spill-buffer-mib N   Total partition write buffers (1..4096, default: 64)\n"
+        "  --spill-writers N      Threads copying and flushing spill buffers (1..64, default: 1)\n"
+        "  --reuse-leaf-buffers   Allocate leaf arrays once instead of once per leaf\n"
+        "  --prefetch-leaves      Read the next leaf while sorting this one (implies buffer reuse)\n"
+        "  --async-output         Write sorted blocks from a background thread (3 output blocks)\n"
         "  --uncached-input       Request macOS F_NOCACHE on the source file\n"
         "  --uncached-spills      Request F_NOCACHE on spill files (reads and writes)\n"
         "  --uncached-output      Request F_NOCACHE on the sorted output\n"
@@ -83,6 +87,9 @@ Options parse(int argc, char** argv) {
             if (flag == "--full-sync") { o.tuning.full_sync = true; continue; }
             if (flag == "--consume-input") { o.tuning.consume_input = true; continue; }
             if (flag == "--stats") { o.tuning.stats = true; continue; }
+            if (flag == "--reuse-leaf-buffers") { o.tuning.reuse_leaf_buffers = true; continue; }
+            if (flag == "--prefetch-leaves") { o.tuning.prefetch_leaves = true; continue; }
+            if (flag == "--async-output") { o.tuning.async_output = true; continue; }
             auto parameter = [&](unsigned& value, unsigned limit) {
                 if (++i == argc) throw std::invalid_argument("missing value for " + flag);
                 const size_t n = number(argv[i], flag);
@@ -94,6 +101,7 @@ Options parse(int argc, char** argv) {
             if (flag == "--gather-threads") { parameter(o.tuning.gather_workers, 256); continue; }
             if (flag == "--block-mib") { parameter(o.tuning.block_mib, 256); continue; }
             if (flag == "--spill-buffer-mib") { parameter(o.tuning.spill_buffer_mib, 4096); continue; }
+            if (flag == "--spill-writers") { parameter(o.tuning.spill_writers, 64); continue; }
         }
         if (flag == "--signed") { o.signed_values = true; continue; }
         if (flag == "--big-endian") { o.big_endian = true; continue; }

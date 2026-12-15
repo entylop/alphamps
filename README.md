@@ -332,6 +332,24 @@ spills stay unaligned, and `--uncached-spills` prints a warning. `--stats`
 reports `misaligned_output_writes`, `misaligned_spill_writes`, and
 `input_punched_bytes`. Measurements in this README predate alignment.
 
+### Optional I/O pipeline flags
+
+These are off by default, so existing runs behave as before. They target
+inputs far larger than memory, where the phase times show serialized I/O.
+
+| Flag | Effect |
+| --- | --- |
+| `--spill-writers N` | N threads copy and flush spill buffers. Each owns the ranges with `r % N`, so spill writes are issued with up to N in flight instead of one. |
+| `--reuse-leaf-buffers` | Allocate the leaf record and index arrays once instead of once per leaf, avoiding repeated page-fault and zero-fill cost. |
+| `--prefetch-leaves` | Read the next leaf into a second record buffer while the current one is sorted and written. It only prefetches when the next leaf fits in the leaf budget left unused by the current one, and implies `--reuse-leaf-buffers`. |
+| `--async-output` | Hand finished output blocks to a writer thread (three blocks in rotation), so gather and sort overlap the output write. |
+
+With these on, `leaf_read_s` and `output_write_s` become the time the main
+thread was blocked rather than the device time. `output_io_s` always reports
+the time spent inside output `write` calls. `--stats` also prints
+`partition_user_s`, `partition_sys_s`, `leaf_user_s`, and `leaf_sys_s`, the
+process CPU time spent in each phase.
+
 With `--stats`, `spill_writes` counts successful spill write system calls
 and `mean_spill_write_bytes` is the total spill bytes divided by that count,
 rounded down. `spill_append_reopens` counts temporary reopens for appending

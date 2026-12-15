@@ -40,6 +40,10 @@ Leave the Mac alone until it finishes. If the input is on an external drive,
 the drive is unmounted and remounted before each sort, so close any Finder
 windows open on it.
 
+To try extra `intsort` flags, put them in `JOULE_EXTRA_FLAGS`, for example
+`JOULE_EXTRA_FLAGS="--uncached-spills --uncached-output --spill-writers 4 --prefetch-leaves --async-output"`
+before the `bash` command. The flags are printed at the start of the run.
+
 ## 3. Optional: skewed keys
 
 If `gensort` is on your PATH, this makes a skewed 1 TB input at the path you
