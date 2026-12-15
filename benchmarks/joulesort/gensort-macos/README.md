@@ -18,6 +18,7 @@ benchmarks/joulesort/gensort-macos/build.sh /usr/local/bin   # and install
 | `sump.c` | `O_DIRECT` is undefined | Define it as 0 when missing, so files open without the direct-I/O hint |
 | `sump.c` | `strerror_r` returns `int`, not a string | `get_error_msg()` uses the macOS form on `__APPLE__` and the original elsewhere |
 | `sump.c` | Three error messages pass the `strerror_r` result to `%s` | Use `get_error_msg()` instead; on macOS these error paths would otherwise crash |
+| `sump.c` | `sp_start failed: SP_MEM_ALLOC_ERROR`: macOS cannot `mmap` `/dev/zero` | Allocate buffers with an anonymous `mmap` (`MAP_ANON`) on `__APPLE__` |
 | `Makefile` | `ld: library 'rt' not found` | Remove `-lrt`; on macOS those functions are in libc |
 
 The modified files carry a notice at the top. The sources still build on Linux.
