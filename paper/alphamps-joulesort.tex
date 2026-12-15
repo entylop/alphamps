@@ -165,6 +165,12 @@ threads, which leaves macOS free to place and rebalance them. Within a range, wo
 buckets from a shared atomic counter, so a worker that is descheduled or slowed simply claims fewer
 buckets instead of delaying the others.
 
+We also tried moving the threads that mostly wait on storage (spill writers, the output writer and
+range prefetch) to efficiency cores by lowering their quality-of-service class, while keeping their
+disk I/O priority unchanged. In alternating 10\,GB runs on an M3 Max, this made every run slower
+(16.8\,s versus 14.6\,s on average): those threads also copy data, and the copies ran more slowly on
+efficiency cores. The entry therefore leaves them at the default class.
+
 \subsection{Memory system}
 Apple silicon uses 128-byte cache lines and 16\,KiB pages, twice and four times the sizes common on
 x86. A 16-byte sort entry packs eight to a cache line, so the radix passes touch far less memory than
@@ -203,6 +209,9 @@ runs, with its standard deviation. The meter samples wall power once per second 
 including the external drives. A separate computer starts each run, times it externally and records
 the power log. Energy is average power during the run multiplied by elapsed time. Output order, record
 count and checksum are verified with valsort, which also reports the duplicate-key count.
+gensort and valsort 1.5 assume Linux; we built them for macOS with four small portability changes:
+no \texttt{O\_DIRECT}, the XSI form of \texttt{strerror\_r}, anonymous memory mappings instead of
+mapping \texttt{/dev/zero}, and no \texttt{librt}. They do not change the generated data.
 \begin{lstlisting}
 gensort -a 10000000000 in
 intsort joulesort --memory-mib 12288 --ranges 192 --block-mib 16 \
