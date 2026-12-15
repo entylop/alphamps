@@ -177,6 +177,8 @@ The `joulesort` command sorts a single file of 100-byte records by its first 10
 bytes in unsigned lexicographic order. It preserves all record bytes and keeps
 equal keys in input order. Use ASCII input from the official
 [gensort and valsort tools](https://www.ordinal.com/gensort.html).
+On macOS, build them with
+[`benchmarks/joulesort/gensort-macos/build.sh`](benchmarks/joulesort/gensort-macos/README.md).
 
 ```sh
 make
