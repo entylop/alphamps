@@ -11,10 +11,10 @@ struct Tuning {
     unsigned gather_workers = 0;
     unsigned block_mib = 8;
     unsigned spill_buffer_mib = 64;
-    unsigned spill_writers = 1;     // Threads that copy and flush spill buffers.
-    bool reuse_leaf_buffers = false; // Keep leaf record/index arrays across leaves.
-    bool prefetch_leaves = false;   // Read the next leaf while sorting this one.
-    bool async_output = false;      // Write sorted blocks from a background thread.
+    unsigned spill_writers = 4;     // Threads that copy and flush spill buffers.
+    bool reuse_leaf_buffers = true; // Keep leaf record/index arrays across leaves.
+    bool prefetch_leaves = true;    // Read the next leaf while sorting this one.
+    bool async_output = true;       // Write sorted blocks from a background thread.
     bool uncached_input = false;
     bool uncached_spills = false;
     bool uncached_output = false;

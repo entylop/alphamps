@@ -332,17 +332,22 @@ spills stay unaligned, and `--uncached-spills` prints a warning. `--stats`
 reports `misaligned_output_writes`, `misaligned_spill_writes`, and
 `input_punched_bytes`. Measurements in this README predate alignment.
 
-### Optional I/O pipeline flags
+### I/O pipeline defaults
 
-These are off by default, so existing runs behave as before. They target
-inputs far larger than memory, where the phase times show serialized I/O.
+The pipeline below is on by default. It targets inputs far larger than memory,
+where serialized I/O dominated the first 1 TB M6 runs. These defaults are the
+expected-best settings and still need confirming with a wall meter on the M6.
 
-| Flag | Effect |
-| --- | --- |
-| `--spill-writers N` | N threads copy and flush spill buffers. Each owns the ranges with `r % N`, so spill writes are issued with up to N in flight instead of one. |
-| `--reuse-leaf-buffers` | Allocate the leaf record and index arrays once instead of once per leaf, avoiding repeated page-fault and zero-fill cost. |
-| `--prefetch-leaves` | Read the next leaf into a second record buffer while the current one is sorted and written. It only prefetches when the next leaf fits in the leaf budget left unused by the current one, and implies `--reuse-leaf-buffers`. |
-| `--async-output` | Hand finished output blocks to a writer thread (three blocks in rotation), so gather and sort overlap the output write. |
+| Default | Turn off with | Effect |
+| --- | --- | --- |
+| 4 spill writers | `--spill-writers 1` | Threads copy and flush spill buffers, each owning the ranges with `r % N`, so several spill writes are in flight. |
+| Leaf buffer reuse | `--no-reuse-leaf-buffers` | Leaf record and index arrays are allocated once instead of once per leaf. Also turns off prefetch. |
+| Leaf prefetch | `--no-prefetch-leaves` | Reads the next leaf while the current one is sorted and written, when it fits in the leaf budget the current leaf leaves unused. |
+| Async output | `--no-async-output` | A writer thread drains three output blocks in rotation, overlapping gather and sort with the output write. |
+| Uncached spills and output (macOS) | `--cached-spills`, `--cached-output` | `F_NOCACHE` on spill files and the sorted output. |
+
+To reproduce the behavior before these defaults, add
+`--spill-writers 1 --no-reuse-leaf-buffers --no-async-output --cached-spills --cached-output`.
 
 With these on, `leaf_read_s` and `output_write_s` become the time the main
 thread was blocked rather than the device time. `output_io_s` always reports

@@ -42,13 +42,15 @@ void usage() {
         "  --gather-threads N     Gather workers (default: inherit --threads)\n"
         "  --block-mib N          Partition and gather block size (1..256, default: 8)\n"
         "  --spill-buffer-mib N   Total partition write buffers (1..4096, default: 64)\n"
-        "  --spill-writers N      Threads copying and flushing spill buffers (1..64, default: 1)\n"
-        "  --reuse-leaf-buffers   Allocate leaf arrays once instead of once per leaf\n"
-        "  --prefetch-leaves      Read the next leaf while sorting this one (implies buffer reuse)\n"
-        "  --async-output         Write sorted blocks from a background thread (3 output blocks)\n"
+        "  --spill-writers N      Threads copying and flushing spill buffers (1..64, default: 4)\n"
+        "  --no-reuse-leaf-buffers  Allocate leaf arrays per leaf (also disables prefetch)\n"
+        "  --no-prefetch-leaves   Do not read the next leaf while sorting this one\n"
+        "  --no-async-output      Write sorted blocks from the sorting thread\n"
         "  --uncached-input       Request macOS F_NOCACHE on the source file\n"
-        "  --uncached-spills      Request F_NOCACHE on spill files (reads and writes)\n"
-        "  --uncached-output      Request F_NOCACHE on the sorted output\n"
+        "  --uncached-spills      Request F_NOCACHE on spill files (default on macOS)\n"
+        "  --uncached-output      Request F_NOCACHE on the sorted output (default on macOS)\n"
+        "  --cached-spills        Use the file cache for spill files\n"
+        "  --cached-output        Use the file cache for the sorted output\n"
         "  --full-sync            Require macOS F_FULLFSYNC before publishing output\n"
         "  --consume-input        DESTROY the input while spilling to save disk space\n"
         "                         (Indy only; the input is left empty)\n"
@@ -68,6 +70,10 @@ size_t number(std::string_view s, const std::string& flag) {
 
 Options parse(int argc, char** argv) {
     Options o;
+#ifdef __APPLE__
+    // A 1 TB sort cannot benefit from the file cache; bypass it for spills and output.
+    o.tuning.uncached_spills = o.tuning.uncached_output = true;
+#endif
     if (argc < 2) throw std::invalid_argument("expected 'sort', 'bench', or 'joulesort'; use --help");
     o.command = argv[1];
     if (o.command != "sort" && o.command != "bench" && o.command != "joulesort")
@@ -90,6 +96,14 @@ Options parse(int argc, char** argv) {
             if (flag == "--reuse-leaf-buffers") { o.tuning.reuse_leaf_buffers = true; continue; }
             if (flag == "--prefetch-leaves") { o.tuning.prefetch_leaves = true; continue; }
             if (flag == "--async-output") { o.tuning.async_output = true; continue; }
+            if (flag == "--no-reuse-leaf-buffers") {
+                o.tuning.reuse_leaf_buffers = o.tuning.prefetch_leaves = false;
+                continue;
+            }
+            if (flag == "--no-prefetch-leaves") { o.tuning.prefetch_leaves = false; continue; }
+            if (flag == "--no-async-output") { o.tuning.async_output = false; continue; }
+            if (flag == "--cached-spills") { o.tuning.uncached_spills = false; continue; }
+            if (flag == "--cached-output") { o.tuning.uncached_output = false; continue; }
             auto parameter = [&](unsigned& value, unsigned limit) {
                 if (++i == argc) throw std::invalid_argument("missing value for " + flag);
                 const size_t n = number(argv[i], flag);
