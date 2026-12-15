@@ -80,6 +80,10 @@ Cpu cpu_now() {
     const auto seconds = [](const timeval& t) { return t.tv_sec + t.tv_usec * 1e-6; };
     return {seconds(usage.ru_utime), seconds(usage.ru_stime)};
 }
+uint64_t physical_memory() {
+    const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
+    return pages > 0 && page > 0 ? uint64_t(pages) * uint64_t(page) : UINT64_MAX;
+}
 size_t spill_file_limit() {
     struct rlimit limit{};
     if (getrlimit(RLIMIT_NOFILE, &limit) != 0) return 96;
@@ -277,6 +281,7 @@ class Sorter {
     uint64_t timed_handoffs_ = 0;
     uint64_t misaligned_output_writes_ = 0, misaligned_spill_writes_ = 0;
     uint64_t input_punched_ = 0;
+    uint64_t leaves_ = 0, wide_leaves_ = 0, prefetched_leaves_ = 0;
     bool warned_unaligned_spills_ = false;
 
     std::atomic<size_t> next_part_{0};
@@ -304,6 +309,19 @@ class Sorter {
             buffer.capacity = count;
         }
         return buffer.records.get();
+    }
+    // Bytes the leaf arrays would hold if slot `slot` kept its buffer and the
+    // other slot held at least `other_count` records.
+    uint64_t leaf_bytes(unsigned slot, size_t other_count, size_t entry_count) const {
+        const size_t other = std::max(leaf_[slot ^ 1].capacity, other_count);
+        return uint64_t(leaf_[slot].capacity + other) * sizeof(Record) +
+               uint64_t(std::max(entries_capacity_, entry_count)) * sizeof(Entry);
+    }
+    uint64_t leaf_limit() const {
+        // The leaf budget, and never more than 3/4 of physical memory.
+        const uint64_t budget = uint64_t(leaf_records_) * (sizeof(Record) + sizeof(Entry));
+        const uint64_t physical = physical_memory();
+        return std::min(budget, physical == UINT64_MAX ? budget : physical / 4 * 3);
     }
     Entry* entry_buffer(size_t count) {
         if (entries_capacity_ < count) {
@@ -443,16 +461,56 @@ class Sorter {
         auto start = Clock::now();
         const auto workers = std::min<size_t>(workers_, (count + io_records - 1) / io_records);
         const unsigned key_byte = prefix;
-        std::vector<Histogram> cursors(workers);
+        // The first scatter digit is one byte, or two bytes when one byte leaves
+        // too few buckets to keep every worker busy. Range partitions of gensort
+        // keys often span only one or two values of their first differing byte,
+        // which left most of each leaf's sort to one or two workers.
+        const bool can_widen = key_byte + 1 < Key{}.size() && workers > 1;
+        const size_t wide_buckets = 65536;
+        std::vector<std::vector<size_t>> cursors(workers,
+                                                 std::vector<size_t>(can_widen ? wide_buckets : 256));
         intsort::parallel_for(workers, [&](size_t worker) {
-            for (size_t i = count * worker / workers; i < count * (worker + 1) / workers; ++i)
-                ++cursors[worker][records[i][key_byte]];
+            auto& row = cursors[worker];
+            const size_t end = count * (worker + 1) / workers;
+            if (can_widen) {
+                for (size_t i = count * worker / workers; i < end; ++i)
+                    ++row[records[i][key_byte] << 8 | records[i][key_byte + 1]];
+            } else {
+                for (size_t i = count * worker / workers; i < end; ++i) ++row[records[i][key_byte]];
+            }
         });
+        bool wide = false;
+        if (can_widen) {
+            size_t busy = 0;
+            for (size_t high = 0; high < 256; ++high) {
+                size_t total = 0;
+                for (const auto& row : cursors)
+                    for (size_t low = 0; low < 256; ++low) total += row[high << 8 | low];
+                busy += total != 0;
+            }
+            wide = busy < 4 * workers;
+            if (!wide) {
+                for (auto& row : cursors) {
+                    for (size_t high = 0; high < 256; ++high) {
+                        size_t total = 0;
+                        for (size_t low = 0; low < 256; ++low) total += row[high << 8 | low];
+                        row[high] = total;
+                    }
+                    row.resize(256);
+                }
+            }
+        }
+        ++leaves_;
+        wide_leaves_ += wide;
+        const size_t buckets = wide ? wide_buckets : 256;
+        const auto digit = [&](const Record& record) -> size_t {
+            return wide ? size_t(record[key_byte]) << 8 | record[key_byte + 1] : record[key_byte];
+        };
         // Assign disjoint slices to workers in input order, preserving record
         // order within a bucket before sorting the compact key/index entries.
-        std::array<size_t, 257> bounds{};
+        std::vector<size_t> bounds(buckets + 1);
         size_t offset = 0;
-        for (size_t bucket = 0; bucket < 256; ++bucket) {
+        for (size_t bucket = 0; bucket < buckets; ++bucket) {
             bounds[bucket] = offset;
             for (auto& cursor : cursors) {
                 const size_t length = cursor[bucket];
@@ -465,15 +523,16 @@ class Sorter {
         intsort::parallel_for(workers, [&](size_t worker) {
             auto& cursor = cursors[worker];
             for (size_t i = count * worker / workers; i < count * (worker + 1) / workers; ++i)
-                entries[cursor[records[i][key_byte]]++] = entry_for(records[i], i);
+                entries[cursor[digit(records[i])]++] = entry_for(records[i], i);
         });
 
+        const unsigned next_byte = key_byte + (wide ? 2 : 1);
         std::atomic<size_t> next{0};
         intsort::parallel_for(workers, [&](size_t) {
-            for (size_t bucket = next++; bucket < 256; bucket = next++) {
+            for (size_t bucket = next++; bucket < buckets; bucket = next++) {
                 const size_t begin = bounds[bucket];
                 const size_t length = bounds[bucket + 1] - begin;
-                if (length > 1) sort_entries(entries + begin, length, key_byte + 1);
+                if (length > 1) sort_entries(entries + begin, length, next_byte);
             }
         });
         sort_s_ += seconds_since(start);
@@ -772,7 +831,9 @@ public:
                   << " fsync_s=" << sync_s
                   << " misaligned_output_writes=" << misaligned_output_writes_
                   << " misaligned_spill_writes=" << misaligned_spill_writes_
-                  << " input_punched_bytes=" << input_punched_ << '\n';
+                  << " input_punched_bytes=" << input_punched_
+                  << " leaves=" << leaves_ << " wide_leaves=" << wide_leaves_
+                  << " prefetched_leaves=" << prefetched_leaves_ << '\n';
     }
 
     // Write the final partial block; call once after the top-level sort.
@@ -839,8 +900,15 @@ public:
                 auto read_start = Clock::now();
                 if (prefetched == i) {
                     prefetch.get();
+                    ++prefetched_leaves_;
                     prefetched = SIZE_MAX;
                 } else {
+                    // The other slot is idle here; drop it if keeping it would
+                    // push this leaf past the budget.
+                    if (uint64_t(part.count + leaf_[slot ^ 1].capacity) * sizeof(Record) +
+                            uint64_t(std::max(entries_capacity_, size_t(part.count))) * sizeof(Entry) >
+                        leaf_limit())
+                        leaf_[slot ^ 1] = LeafBuffer{};
                     auto child = open_part(part);
                     load_leaf(*child, part.count, slot);
                 }
@@ -849,11 +917,11 @@ public:
                 while (next < partitions.size() && !partitions[next].count) ++next;
                 if (workers_ > 1 && next < partitions.size()) {
                     const auto& following = partitions[next];
-                    // Prefetch only when the next leaf's records fit in the memory this
-                    // leaf leaves unused, so the leaf budget still bounds the total.
-                    const auto slack = (leaf_records_ - part.count) * (sizeof(Record) + sizeof(Entry));
+                    // Prefetch only when both leaves' arrays, including buffers kept
+                    // from earlier leaves, fit in the leaf budget and in memory.
                     if (following.common_prefix < Key{}.size() && following.count <= leaf_records_ &&
-                        following.count <= slack / sizeof(Record)) {
+                        leaf_bytes(slot, following.count, std::max(part.count, following.count)) <=
+                            leaf_limit()) {
                         prefetched = next;
                         prefetch = std::async(std::launch::async,
                                               [this, &open_part, &following, other = slot ^ 1u] {
