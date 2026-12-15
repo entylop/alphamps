@@ -21,6 +21,10 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/resource.h>
+#ifdef __APPLE__
+#include <pthread.h>
+#include <pthread/qos.h>
+#endif
 
 namespace joulesort {
 namespace {
@@ -79,6 +83,18 @@ Cpu cpu_now() {
     getrusage(RUSAGE_SELF, &usage);
     const auto seconds = [](const timeval& t) { return t.tv_sec + t.tv_usec * 1e-6; };
     return {seconds(usage.ru_utime), seconds(usage.ru_stime)};
+}
+// Lower the calling thread's scheduling class so macOS may place it on an
+// efficiency core, while keeping its disk I/O at normal priority (a lower QoS
+// class would otherwise also throttle its I/O). A no-op elsewhere.
+void apply_io_qos(unsigned mode) {
+#ifdef __APPLE__
+    if (!mode) return;
+    pthread_set_qos_class_self_np(mode == 2 ? QOS_CLASS_BACKGROUND : QOS_CLASS_UTILITY, 0);
+    setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_IMPORTANT);
+#else
+    (void)mode;
+#endif
 }
 uint64_t physical_memory() {
     const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
@@ -416,7 +432,10 @@ class Sorter {
                 std::memmove(out_data(), out_data() + n, output_used_ * sizeof(Record));
             return;
         }
-        if (!writer_.joinable()) writer_ = std::thread([this] { writer_loop(); });
+        if (!writer_.joinable()) writer_ = std::thread([this] {
+            apply_io_qos(tuning_.io_qos);
+            writer_loop();
+        });
         const size_t tail = output_used_ - n;
         const size_t old_slot = output_slot_;
         const size_t next_slot = (old_slot + 1) % output_slots_.size();
@@ -712,7 +731,7 @@ class Sorter {
             }
         };
         auto drain = [&] {
-            if (writers == 1) {
+            if (writers == 1 && !tuning_.io_qos) {
                 for (size_t r = 0; r < ranges; ++r) drain_range(r, spill_stats[0]);
                 return;
             }
@@ -721,13 +740,17 @@ class Sorter {
             std::vector<std::exception_ptr> errors(writers);
             auto run = [&](size_t w) {
                 try {
+                    apply_io_qos(tuning_.io_qos);
                     for (size_t r = w; r < ranges; r += writers) drain_range(r, spill_stats[w]);
                 } catch (...) { errors[w] = std::current_exception(); }
             };
+            // With --io-qos every writer gets its own thread, so the scheduling
+            // class is never changed on a GCD worker.
+            const size_t first = tuning_.io_qos ? 0 : 1;
             std::vector<std::thread> threads;
-            threads.reserve(writers - 1);
-            for (size_t w = 1; w < writers; ++w) threads.emplace_back(run, w);
-            run(0);
+            threads.reserve(writers - first);
+            for (size_t w = first; w < writers; ++w) threads.emplace_back(run, w);
+            if (first) run(0);  // Writer 0 runs on the calling thread.
             for (auto& thread : threads) thread.join();
             for (auto& error : errors) if (error) std::rethrow_exception(error);
         };
@@ -925,6 +948,7 @@ public:
                         prefetched = next;
                         prefetch = std::async(std::launch::async,
                                               [this, &open_part, &following, other = slot ^ 1u] {
+                            apply_io_qos(tuning_.io_qos);
                             auto child = open_part(following);
                             load_leaf(*child, following.count, other);
                         });

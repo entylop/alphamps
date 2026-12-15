@@ -15,6 +15,11 @@ struct Tuning {
     bool reuse_leaf_buffers = true; // Keep leaf record/index arrays across leaves.
     bool prefetch_leaves = true;    // Read the next leaf while sorting this one.
     bool async_output = true;       // Write sorted blocks from a background thread.
+    // Scheduling class for the I/O helper threads (spill writers, output writer,
+    // range prefetch): 0 inherits, 1 utility, 2 background. On Apple silicon a
+    // lower class lets macOS run them on efficiency cores. Disk I/O priority is
+    // kept at the normal level either way.
+    unsigned io_qos = 0;
     bool uncached_input = false;
     bool uncached_spills = false;
     bool uncached_output = false;

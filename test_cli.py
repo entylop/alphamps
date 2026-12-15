@@ -115,7 +115,11 @@ with tempfile.TemporaryDirectory() as directory:
                   # The behavior before the pipeline became the default.
                   ["--spill-writers", 1, "--no-reuse-leaf-buffers", "--no-async-output",
                    "--cached-spills", "--cached-output"],
-                  ["--no-prefetch-leaves"]):
+                  ["--no-prefetch-leaves"],
+                  # I/O helper threads at a lower scheduling class (macOS only; the
+                  # thread layout changes everywhere, including one spill writer).
+                  ["--io-qos", "utility", "--spill-writers", 1],
+                  ["--io-qos", "background", "--spill-writers", 3]):
         for budget in (1, 8):
             result = run("joulesort", "--threads", 2, "--memory-mib", budget, "--block-mib", 1,
                          "--spill-buffer-mib", 1, "--stats", *extra, source, output)

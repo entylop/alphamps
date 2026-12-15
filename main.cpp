@@ -46,6 +46,8 @@ void usage() {
         "  --no-reuse-leaf-buffers  Allocate leaf arrays per leaf (also disables prefetch)\n"
         "  --no-prefetch-leaves   Do not read the next leaf while sorting this one\n"
         "  --no-async-output      Write sorted blocks from the sorting thread\n"
+        "  --io-qos CLASS         Scheduling class for I/O helper threads on macOS:\n"
+        "                         default, utility or background (default: default)\n"
         "  --uncached-input       Request macOS F_NOCACHE on the source file\n"
         "  --uncached-spills      Request F_NOCACHE on spill files (default on macOS)\n"
         "  --uncached-output      Request F_NOCACHE on the sorted output (default on macOS)\n"
@@ -102,6 +104,15 @@ Options parse(int argc, char** argv) {
             }
             if (flag == "--no-prefetch-leaves") { o.tuning.prefetch_leaves = false; continue; }
             if (flag == "--no-async-output") { o.tuning.async_output = false; continue; }
+            if (flag == "--io-qos") {
+                if (i + 1 >= argc) throw std::runtime_error("--io-qos needs a value");
+                const std::string value = argv[++i];
+                if (value == "default") o.tuning.io_qos = 0;
+                else if (value == "utility") o.tuning.io_qos = 1;
+                else if (value == "background") o.tuning.io_qos = 2;
+                else throw std::runtime_error("--io-qos must be default, utility or background");
+                continue;
+            }
             if (flag == "--cached-spills") { o.tuning.uncached_spills = false; continue; }
             if (flag == "--cached-output") { o.tuning.uncached_output = false; continue; }
             auto parameter = [&](unsigned& value, unsigned limit) {
