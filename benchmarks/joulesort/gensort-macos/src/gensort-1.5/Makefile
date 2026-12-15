@@ -1,5 +1,8 @@
 # gensort and valsort Makefile
 #
+# Modified for the alphamps repository (December 2026): removed -lrt, which
+# macOS does not have (its functions are in libc). See ../../README.md.
+#
 # Define USE_SUMP_PUMP as "1" to use the SUMP Pump library to make
 # multithreaded versions of gensort and valsort.  Use any other value
 # to make single-threaded versions.  SUMP Pump requires the pthread library.
@@ -14,10 +17,10 @@ all: gensort valsort
 ifeq ($(USE_SUMP_PUMP),1)
 # {
 gensort: gensort.c rand16.o rand16.h sump.o
-	gcc -g $(CFLAGS) -o gensort -DSUMP_PUMP gensort.c rand16.o sump.o -lz -lpthread -ldl -lrt
+	gcc -g $(CFLAGS) -o gensort -DSUMP_PUMP gensort.c rand16.o sump.o -lz -lpthread -ldl
 
 valsort: valsort.c rand16.o rand16.h sump.o
-	gcc -g $(CFLAGS) -o valsort -DSUMP_PUMP valsort.c rand16.o sump.o -lz -lpthread -ldl -lrt
+	gcc -g $(CFLAGS) -o valsort -DSUMP_PUMP valsort.c rand16.o sump.o -lz -lpthread -ldl
 
 sump.o: sump.c sump.h
 	gcc -g $(BITS) -Wall -Wno-char-subscripts -c -DSUMP_PUMP_NO_SORT sump.c

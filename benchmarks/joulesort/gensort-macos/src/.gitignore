@@ -1,0 +1,4 @@
+*.o
+gensort
+valsort
+*.dat
