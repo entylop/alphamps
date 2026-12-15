@@ -14,7 +14,11 @@ make -C "$src"
 # printed. valsort also reports the file as unordered, which is expected here.
 check=$(mktemp -d)
 trap 'rm -rf "$check"' EXIT
-"$src/gensort" -a -c 1000 "$check/check.dat" 2> "$check/gensort.txt"
+if ! "$src/gensort" -a -c 1000 "$check/check.dat" 2> "$check/gensort.txt"; then
+    echo "error: gensort failed:" >&2
+    cat "$check/gensort.txt" >&2
+    exit 1
+fi
 "$src/valsort" "$check/check.dat" > "$check/valsort.txt" 2>&1 || true
 expected=$(tr -d '[:space:]' < "$check/gensort.txt")
 if ! grep -q "^Records: 1000$" "$check/valsort.txt" ||
@@ -26,6 +30,9 @@ fi
 echo "gensort and valsort built in $src (self-check passed)"
 
 if [ $# -ge 1 ]; then
-    cp "$src/gensort" "$src/valsort" "$1"/
+    # /usr/local/bin is owned by root on macOS; use sudo there if needed.
+    if [ -w "$1" ]; then cp "$src/gensort" "$src/valsort" "$1"/
+    else sudo cp "$src/gensort" "$src/valsort" "$1"/
+    fi
     echo "installed to $1"
 fi

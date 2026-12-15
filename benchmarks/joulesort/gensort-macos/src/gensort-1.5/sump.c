@@ -2,11 +2,21 @@
  *   - define O_DIRECT as 0 where the platform lacks it (macOS);
  *   - get_error_msg() uses the XSI strerror_r on macOS;
  *   - three error messages use get_error_msg() instead of the GNU
- *     strerror_r return value.
+ *     strerror_r return value;
+ *   - buffers are allocated with anonymous mmap on macOS, which cannot
+ *     mmap /dev/zero.
  * See ../../README.md. Distributed under the GNU GPL version 2 (gpl-2.0.txt).
  */
 #ifndef O_DIRECT
 #define O_DIRECT 0
+#endif
+/* macOS cannot mmap /dev/zero; use an anonymous mapping there. */
+#if defined(__APPLE__)
+# define SUMP_ZERO_MAP_FLAGS (MAP_PRIVATE | MAP_ANON)
+# define SUMP_ZERO_FD (-1)
+#else
+# define SUMP_ZERO_MAP_FLAGS MAP_PRIVATE
+# define SUMP_ZERO_FD Zero_fd
 #endif
 /* sump.c - SUMP Pump(TM) SMP/CMP parallel data pump library.
  *          SUMP Pump is a trademark of Ordinal Technology Corp
@@ -2116,7 +2126,7 @@ static void *file_writer_direct(void *arg)
     }
 #else
     init_zero_fd();
-    buf = mmap(NULL, alloc_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, Zero_fd, 0);
+    buf = mmap(NULL, alloc_size, PROT_READ | PROT_WRITE, SUMP_ZERO_MAP_FLAGS, SUMP_ZERO_FD, 0);
     if (buf == MAP_FAILED)
     {
         sp_raise_error(sp, SP_MEM_ALLOC_ERROR,
@@ -5333,7 +5343,7 @@ int sp_start(sp_t *caller_sp,
         init_zero_fd();
         sp->in_buf[i].in_buf = mmap(NULL, buf_size,
                                     PROT_READ | PROT_WRITE,
-                                    MAP_PRIVATE, Zero_fd, 0);
+                                    SUMP_ZERO_MAP_FLAGS, SUMP_ZERO_FD, 0);
         if (sp->in_buf[i].in_buf == MAP_FAILED)
             return (SP_MEM_ALLOC_ERROR);
 #endif
