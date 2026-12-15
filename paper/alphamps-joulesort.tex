@@ -148,6 +148,15 @@ three blocks drained by a writer thread, so gathering continues while earlier bl
 Range and entry buffers are allocated once and reused, which avoids repeated page faults on about a
 terabyte of fresh memory.
 
+\section{Apple Silicon Specifics}
+Three properties of the platform shape the implementation. First, Apple silicon pairs performance
+cores with slower efficiency cores. The sort starts one worker per performance core, read from
+\texttt{hw.perflevel0.physicalcpu}, because each parallel stage finishes only when its slowest worker
+does. Second, parallel loops are dispatched through Grand Central Dispatch at user-initiated priority
+rather than on pinned threads, which leaves macOS free to place and rebalance work across both core
+types. Third, memory pages are 16\,KiB rather than 4\,KiB, which sets the alignment rules of the
+uncached I/O described next. The sort uses neither the GPU nor hand-written SIMD code.
+
 \section{I/O Efficiency}
 A 1\,TB sort cannot benefit from the file cache, so spill and output files are opened with macOS
 \texttt{F\_NOCACHE}, avoiding an extra memory copy per byte. This only takes effect for page-aligned
