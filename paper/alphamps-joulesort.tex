@@ -1,0 +1,206 @@
+% alphamps: JouleSort 1 TB entry. Build with: make -C paper
+\documentclass[10pt,letterpaper]{article}
+\usepackage[T1]{fontenc}
+\usepackage{mathptmx}
+\usepackage{courier}
+\usepackage[margin=1in,top=0.85in,bottom=0.9in]{geometry}
+\usepackage{booktabs}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{positioning}
+\usepackage{caption}
+\usepackage{titlesec}
+\usepackage[hidelinks]{hyperref}
+
+\captionsetup{font=small,labelsep=period}
+\titleformat{\section}{\normalfont\large\bfseries}{\thesection}{0.6em}{}
+\titleformat{\subsection}{\normalfont\normalsize\bfseries\itshape}{\thesubsection}{0.6em}{}
+\titlespacing*{\section}{0pt}{9pt}{4pt}
+\titlespacing*{\subsection}{0pt}{5pt}{2pt}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+\lstset{basicstyle=\ttfamily\footnotesize,columns=fullflexible,xleftmargin=14pt,
+        aboveskip=2pt,belowskip=4pt,keepspaces=true}
+% Values still to be filled in after the official runs.
+\newcommand{\fillin}[1]{[#1]}
+
+\title{\vspace{-1.2em}\textbf{alphamps: A Two-Pass Range Sort for JouleSort on Apple Silicon}}
+\author{Christophe Hivert\\
+  San Francisco, CA\\
+  \href{mailto:christophe.hivert@gmail.com}{\texttt{christophe.hivert@gmail.com}}}
+\date{JouleSort $10^{10}$-record (1\,TB) entry \textperiodcentered{} December 2026}
+
+\begin{document}
+\maketitle
+\vspace{-1em}
+
+\begin{abstract}
+\noindent alphamps sorts $10^{10}$ 100-byte records on a single Apple M6 Mac. It partitions the input
+into 128 key ranges in one pass and sorts each range in memory in a second pass, so the output is
+produced by concatenation rather than merging and every byte is read twice and written twice.
+Sorting operates on 16-byte key/index entries, and whole records move once, in a final gather.
+Reading, sorting and writing are overlapped in both passes, and streaming files bypass the file
+cache with page-aligned transfers. This paper describes the algorithm, the system and the
+measurement method.
+\end{abstract}
+
+\section{Introduction}
+JouleSort~\cite{joulesort} ranks systems by the energy needed to sort a fixed amount of data,
+measured at the wall. Energy is average power multiplied by elapsed time. On a small machine whose
+power draw varies little during a sort, the energy is set mostly by elapsed time. So the design aims
+to move each byte as few times as possible and to keep the storage devices and cores busy throughout,
+because idle components still draw power.
+
+For data larger than memory, an external sort must read and write the data at least twice.
+alphamps meets that bound and spends its effort on overlapping the remaining work with I/O.
+
+\section{System}
+\begin{table}[h]
+\centering
+\caption{System configuration.}
+\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Component & Configuration \\
+\midrule
+Computer & Apple M6 Mac \fillin{model, cores, memory} \\
+Input and output & Three external 2\,TB drives \fillin{model}, striped into one 6\,TB volume \\
+Temporary files & Internal SSD (about 2\,TB free) \\
+Operating system & macOS \fillin{version} \\
+Software & alphamps, C++20, clang -O3, single process \\
+Power meter & \fillin{model}, wall power, sampled once per second, logged by a separate Raspberry Pi \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Algorithm}
+\subsection{Overview}
+The first pass reads the input once and writes each record to one of 128 range files on the internal
+SSD. Every key in range $r$ is smaller than every key in range $r+1$, and each range fits in memory.
+The second pass reads the ranges in order, sorts each one, and appends it to the output
+(Figure~\ref{fig:passes}). A range that exceeds the memory budget, for example under skewed keys, is
+partitioned again on the next key byte.
+
+\subsection{Range selection}
+gensort ASCII keys use the 95 printable characters, so the first two key bytes take 9,025 equally
+likely values. Each record's two-byte rank is scaled to the range count, which yields ranges within
+about 1.4\% of each other without a sampling pass. Bytes outside the printable set map to the first or
+last range, which keeps any binary input correctly ordered.
+\begin{lstlisting}
+if (r[0] < 32) return 0;
+if (r[0] > 126) return ranges - 1;
+rank = (r[0] - 32) * 95 + clamp(r[1], 32, 126) - 32;
+return rank * ranges / (95 * 95);
+\end{lstlisting}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[
+  stage/.style={draw,thin,fill=black!6,minimum width=28mm,minimum height=9.5mm,align=center,font=\small},
+  io/.style={stage,fill=white},
+  every node/.append style={inner sep=2pt},
+  >=stealth]
+  \node[anchor=west,font=\small\bfseries] at (-1.4,1.15) {Pass 1: partition};
+  \node[io] (in) at (0,0) {\textbf{Input}\\[-1pt]\textit{\footnotesize 1\,TB, striped volume}};
+  \node[stage,right=6mm of in] (cl) {\textbf{Classify}\\[-1pt]\textit{\footnotesize histogram + scatter}};
+  \node[stage,right=6mm of cl] (dr) {\textbf{Drain}\\[-1pt]\textit{\footnotesize 4 spill writers}};
+  \node[io,right=6mm of dr] (rf) {\textbf{128 range files}\\[-1pt]\textit{\footnotesize internal SSD}};
+  \draw[->] (in) -- (cl); \draw[->] (cl) -- (dr); \draw[->] (dr) -- (rf);
+  \node[anchor=west,font=\small\bfseries] at (-1.4,-1.35) {Pass 2: sort each range in key order};
+  \begin{scope}[yshift=-2.5cm, stage/.append style={minimum width=22mm}]
+  \node[stage] (rd) at (-0.25,0) {\textbf{Read range}\\[-1pt]\textit{\footnotesize prefetch next}};
+  \node[stage,right=4mm of rd] (so) {\textbf{Sort}\\[-1pt]\textit{\footnotesize 16-byte entries}};
+  \node[stage,right=4mm of so] (ga) {\textbf{Gather}\\[-1pt]\textit{\footnotesize whole records}};
+  \node[stage,right=4mm of ga] (wr) {\textbf{Write}\\[-1pt]\textit{\footnotesize async, 3 blocks}};
+  \node[io,right=4mm of wr] (out) {\textbf{Output}\\[-1pt]\textit{\footnotesize striped volume}};
+  \draw[->] (rd) -- (so); \draw[->] (so) -- (ga); \draw[->] (ga) -- (wr); \draw[->] (wr) -- (out);
+  \end{scope}
+\end{tikzpicture}
+\caption{The two passes. Shaded stages run concurrently with the stages next to them.}
+\label{fig:passes}
+\end{figure}
+
+\subsection{Partition pass}
+Input is read in 16\,MiB blocks. While block $n+1$ is classified, by counting records per range on all
+cores and scattering them into contiguous groups, block $n$ is drained into per-range buffers of about
+1.2\,MB. Four writer threads flush full buffers, each owning the ranges congruent to its index modulo
+four, so the SSD always has several writes outstanding and no locks are needed.
+
+\subsection{Sorting a range}
+Each record is represented by a 16-byte entry: the first eight key bytes as a big-endian integer, the
+last two key bytes, and the record's position, in the spirit of AlphaSort's key-prefix
+sort~\cite{alphasort}. Entries are sorted by an in-place most-significant-digit radix sort that
+permutes entries by cycle following, falling back to comparison sort for groups of 256 or fewer. Ties
+are restored to input order, so the sort is stable. A gather then copies whole records to the output
+in sorted order.
+\begin{lstlisting}
+struct Entry { uint64_t head; uint16_t tail; uint32_t index; };  // 16 bytes
+\end{lstlisting}
+The buckets of the first radix pass are the units of parallel work. A range built from two key bytes
+often spans only one or two values of its first differing byte, which would leave most cores idle;
+with 128 ranges this happens for 93 of them. When one byte yields fewer than four non-empty buckets
+per core, the first pass uses a two-byte digit instead, giving about 70 buckets per range.
+
+\subsection{Overlapping the second pass}
+Two range buffers allow range $k+1$ to be read while range $k$ is sorted, provided both fit within the
+memory budget and within three quarters of physical memory. Sorted output passes through a ring of
+three blocks drained by a writer thread, so gathering continues while earlier blocks are written.
+Range and entry buffers are allocated once and reused, which avoids repeated page faults on about a
+terabyte of fresh memory.
+
+\section{I/O Efficiency}
+A 1\,TB sort cannot benefit from the file cache, so spill and output files are opened with macOS
+\texttt{F\_NOCACHE}, avoiding an extra memory copy per byte. This only takes effect for page-aligned
+buffers, offsets and lengths. 4,096 records (400\,KiB) is the smallest whole number of records that is
+a multiple of the 16\,KiB page, so all block sizes are multiples of it, and each range's unaligned tail
+is carried into the next output block. Every output write except the last is therefore aligned. The
+output is written to a temporary file, flushed with \texttt{F\_FULLFSYNC}, and then linked to its final
+name, so an interrupted run never leaves a partial output file.
+
+\section{Measurement}
+Following the benchmark rules~\cite{sortbenchmark}, the result is the average of five consecutive
+runs, with its standard deviation. The meter samples wall power once per second for the whole system,
+including the external drives. A separate computer starts each run, times it externally and records
+the power log. Energy is average power during the run multiplied by elapsed time. Output order, record
+count and checksum are verified with valsort, which also reports the duplicate-key count.
+\begin{lstlisting}
+gensort -a 10000000000 in
+intsort joulesort --memory-mib 16384 --ranges 128 --block-mib 16 \
+        --spill-buffer-mib 128 --full-sync in out
+valsort out
+\end{lstlisting}
+
+\section{Results}
+\begin{table}[h]
+\centering
+\caption{Five consecutive 1\,TB runs.}
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Run & Time (s) & Avg.\ power (W) & Energy (kJ) & Records/J \\
+\midrule
+1 & & & & \\
+2 & & & & \\
+3 & & & & \\
+4 & & & & \\
+5 & & & & \\
+\midrule
+Mean $\pm$ s.d. & & & & \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A preliminary run of an earlier version on the same system sorted 1\,TB in 1,186\,s using 45.3\,kJ,
+or about 221,000 records per joule. The changes described in Sections 3.3 to 3.5 target the time that
+run spent waiting on single-threaded spill writes, unoverlapped range I/O and under-parallelized range
+sorting. \fillin{Skewed-input result, input and output checksums, and duplicate count.}
+
+\begin{thebibliography}{3}\small
+\bibitem{joulesort} S.~Rivoire, M.~A.~Shah, P.~Ranganathan, and C.~Kozyrakis. JouleSort: A Balanced
+  Energy-Efficiency Benchmark. In \emph{Proc.\ ACM SIGMOD}, 2007.
+\bibitem{sortbenchmark} Sort Benchmark Home Page and FAQ. \url{https://sortbenchmark.org}.
+\bibitem{alphasort} C.~Nyberg, T.~Barclay, Z.~Cvetanovic, J.~Gray, and D.~Lomet. AlphaSort: A RISC
+  Machine Sort. In \emph{Proc.\ ACM SIGMOD}, 1994.
+\end{thebibliography}
+
+\end{document}
