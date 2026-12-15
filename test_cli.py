@@ -111,7 +111,11 @@ with tempfile.TemporaryDirectory() as directory:
     # recursive-spill and oversized-bucket paths above.
     for extra in (["--reuse-leaf-buffers"], ["--spill-writers", 3], ["--prefetch-leaves"],
                   ["--async-output"],
-                  ["--spill-writers", 4, "--prefetch-leaves", "--async-output"]):
+                  ["--spill-writers", 4, "--prefetch-leaves", "--async-output"],
+                  # The behavior before the pipeline became the default.
+                  ["--spill-writers", 1, "--no-reuse-leaf-buffers", "--no-async-output",
+                   "--cached-spills", "--cached-output"],
+                  ["--no-prefetch-leaves"]):
         for budget in (1, 8):
             result = run("joulesort", "--threads", 2, "--memory-mib", budget, "--block-mib", 1,
                          "--spill-buffer-mib", 1, "--stats", *extra, source, output)

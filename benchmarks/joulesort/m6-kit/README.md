@@ -40,9 +40,10 @@ Leave the Mac alone until it finishes. If the input is on an external drive,
 the drive is unmounted and remounted before each sort, so close any Finder
 windows open on it.
 
-To try extra `intsort` flags, put them in `JOULE_EXTRA_FLAGS`, for example
-`JOULE_EXTRA_FLAGS="--uncached-spills --uncached-output --spill-writers 4 --prefetch-leaves --async-output"`
-before the `bash` command. The flags are printed at the start of the run.
+To try extra `intsort` flags, put them in `JOULE_EXTRA_FLAGS` before the
+`bash` command. The I/O pipeline is on by default; for example,
+`JOULE_EXTRA_FLAGS="--spill-writers 1 --no-reuse-leaf-buffers --no-async-output --cached-spills --cached-output"`
+reproduces the first M6 runs. The flags are printed at the start of the run.
 
 ## 3. Optional: skewed keys
 
