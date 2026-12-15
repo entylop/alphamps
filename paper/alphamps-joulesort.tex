@@ -36,7 +36,7 @@
 
 \begin{abstract}
 \noindent alphamps sorts $10^{10}$ 100-byte records on a single Apple M6 Mac. It partitions the input
-into 128 key ranges in one pass and sorts each range in memory in a second pass, so the output is
+into 192 key ranges in one pass and sorts each range in memory in a second pass, so the output is
 produced by concatenation rather than merging and every byte is read twice and written twice.
 Sorting operates on 16-byte key/index entries, and whole records move once, in a final gather.
 Reading, sorting and writing are overlapped in both passes, and streaming files bypass the file
@@ -63,7 +63,7 @@ alphamps meets that bound and spends its effort on overlapping the remaining wor
 \toprule
 Component & Configuration \\
 \midrule
-Computer & Apple M6 Mac \fillin{model, cores, memory} \\
+Computer & Apple M6 Mac \fillin{model, cores}, 24\,GB memory \\
 Input and output & Three external 2\,TB drives \fillin{model}, striped into one 6\,TB volume \\
 Temporary files & Internal SSD (about 2\,TB free) \\
 Operating system & macOS \fillin{version} \\
@@ -75,7 +75,7 @@ Power meter & \fillin{model}, wall power, sampled once per second, logged by a s
 
 \section{Algorithm}
 \subsection{Overview}
-The first pass reads the input once and writes each record to one of 128 range files on the internal
+The first pass reads the input once and writes each record to one of 192 range files on the internal
 SSD. Every key in range $r$ is smaller than every key in range $r+1$, and each range fits in memory.
 The second pass reads the ranges in order, sorts each one, and appends it to the output
 (Figure~\ref{fig:passes}). A range that exceeds the memory budget, for example under skewed keys, is
@@ -84,7 +84,7 @@ partitioned again on the next key byte.
 \subsection{Range selection}
 gensort ASCII keys use the 95 printable characters, so the first two key bytes take 9,025 equally
 likely values. Each record's two-byte rank is scaled to the range count, which yields ranges within
-about 1.4\% of each other without a sampling pass. Bytes outside the printable set map to the first or
+about 2\% of each other without a sampling pass. Bytes outside the printable set map to the first or
 last range, which keeps any binary input correctly ordered.
 \begin{lstlisting}
 if (r[0] < 32) return 0;
@@ -104,7 +104,7 @@ return rank * ranges / (95 * 95);
   \node[io] (in) at (0,0) {\textbf{Input}\\[-1pt]\textit{\footnotesize 1\,TB, striped volume}};
   \node[stage,right=6mm of in] (cl) {\textbf{Classify}\\[-1pt]\textit{\footnotesize histogram + scatter}};
   \node[stage,right=6mm of cl] (dr) {\textbf{Drain}\\[-1pt]\textit{\footnotesize 4 spill writers}};
-  \node[io,right=6mm of dr] (rf) {\textbf{128 range files}\\[-1pt]\textit{\footnotesize internal SSD}};
+  \node[io,right=6mm of dr] (rf) {\textbf{192 range files}\\[-1pt]\textit{\footnotesize internal SSD}};
   \draw[->] (in) -- (cl); \draw[->] (cl) -- (dr); \draw[->] (dr) -- (rf);
   \node[anchor=west,font=\small\bfseries] at (-1.4,-1.35) {Pass 2: sort each range in key order};
   \begin{scope}[yshift=-2.5cm, stage/.append style={minimum width=22mm}]
@@ -138,12 +138,12 @@ struct Entry { uint64_t head; uint16_t tail; uint32_t index; };  // 16 bytes
 \end{lstlisting}
 The buckets of the first radix pass are the units of parallel work. A range built from two key bytes
 often spans only one or two values of its first differing byte, which would leave most cores idle;
-with 128 ranges this happens for 93 of them. When one byte yields fewer than four non-empty buckets
-per core, the first pass uses a two-byte digit instead, giving about 70 buckets per range.
+with 192 ranges this happens for 92 of them. When one byte yields fewer than four non-empty buckets
+per core, the first pass uses a two-byte digit instead, giving about 47 buckets per range.
 
 \subsection{Overlapping the second pass}
 Two range buffers allow range $k+1$ to be read while range $k$ is sorted, provided both fit within the
-memory budget and within three quarters of physical memory. Sorted output passes through a ring of
+memory budget and within three quarters of physical memory. With a 12\,GiB budget and 192 ranges, two ranges and their entries take about 11.5\,GB, leaving the rest of the 24\,GB for the operating system. Sorted output passes through a ring of
 three blocks drained by a writer thread, so gathering continues while earlier blocks are written.
 Range and entry buffers are allocated once and reused, which avoids repeated page faults on about a
 terabyte of fresh memory.
@@ -165,8 +165,8 @@ the power log. Energy is average power during the run multiplied by elapsed time
 count and checksum are verified with valsort, which also reports the duplicate-key count.
 \begin{lstlisting}
 gensort -a 10000000000 in
-intsort joulesort --memory-mib 16384 --ranges 128 --block-mib 16 \
-        --spill-buffer-mib 128 --full-sync in out
+intsort joulesort --memory-mib 12288 --ranges 192 --block-mib 16 \
+        --spill-buffer-mib 192 --full-sync in out
 valsort out
 \end{lstlisting}
 
