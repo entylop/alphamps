@@ -134,6 +134,41 @@ with tempfile.TemporaryDirectory() as directory:
     assert int(fields["spill_append_reopens"]) > 0
     output.unlink()
 
+    # gensort -a style keys: range partitions span one or two first bytes, so
+    # leaves must widen the first digit to keep workers busy.
+    printable = [bytes(rng.randrange(32, 127) for _ in range(10)) for _ in range(60_000)]
+    printable += [b"zz" + bytes(rng.randrange(32, 127) for _ in range(8))] * 3
+    printable_records = [key + i.to_bytes(8, "big") + rng.randbytes(82)
+                         for i, key in enumerate(printable)]
+    printable_source = root / "printable"
+    printable_source.write_bytes(b"".join(printable_records))
+    printable_expected = b"".join(sorted(printable_records, key=lambda record: record[:10]))
+    for extra in ([], ["--no-prefetch-leaves"], ["--threads", 1]):
+        result = run("joulesort", "--threads", 4, "--memory-mib", 1, "--ranges", 32,
+                     "--block-mib", 1, "--spill-buffer-mib", 2, "--stats", *extra,
+                     printable_source, output)
+        fields = dict(token.split("=", 1) for token in result.stderr.decode().split() if "=" in token)
+        assert output.read_bytes() == printable_expected, extra
+        assert int(fields["leaves"]) > 0
+        if not extra:
+            assert int(fields["prefetched_leaves"]) > 0
+        output.unlink()
+    # A leaf large enough for two workers whose keys use two first-byte values,
+    # like a 1 TB range partition, must take the two-byte first digit.
+    narrow = [bytes([rng.choice((65, 66))]) + rng.randbytes(9) for _ in range(70_000)]
+    narrow += [narrow[5]] * 50
+    narrow_records = [key + i.to_bytes(8, "big") + rng.randbytes(82) for i, key in enumerate(narrow)]
+    narrow_source = root / "narrow"
+    narrow_source.write_bytes(b"".join(narrow_records))
+    narrow_expected = b"".join(sorted(narrow_records, key=lambda record: record[:10]))
+    for threads, wide in ((4, True), (1, False)):
+        result = run("joulesort", "--threads", threads, "--memory-mib", 16, "--block-mib", 1,
+                     "--stats", narrow_source, output)
+        fields = dict(token.split("=", 1) for token in result.stderr.decode().split() if "=" in token)
+        assert output.read_bytes() == narrow_expected
+        assert (int(fields["wide_leaves"]) > 0) == wide
+        output.unlink()
+
     # --consume-input frees the input while spilling and leaves it empty.
     consumed = root / "consumed"
     consumed.write_bytes(raw)

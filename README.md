@@ -346,6 +346,12 @@ expected-best settings and still need confirming with a wall meter on the M6.
 | Async output | `--no-async-output` | A writer thread drains three output blocks in rotation, overlapping gather and sort with the output write. |
 | Uncached spills and output (macOS) | `--cached-spills`, `--cached-output` | `F_NOCACHE` on spill files and the sorted output. |
 
+Leaves whose first sort byte takes fewer than four values per worker scatter
+on two bytes instead of one, so range partitions of gensort keys keep every
+worker busy. `--stats` reports `leaves`, `wide_leaves` and `prefetched_leaves`.
+Prefetch also stays within the leaf budget counting buffers kept from earlier
+leaves, and within 3/4 of physical memory.
+
 To reproduce the behavior before these defaults, add
 `--spill-writers 1 --no-reuse-leaf-buffers --no-async-output --cached-spills --cached-output`.
 
