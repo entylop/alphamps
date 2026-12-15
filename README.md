@@ -352,6 +352,13 @@ worker busy. `--stats` reports `leaves`, `wide_leaves` and `prefetched_leaves`.
 Prefetch also stays within the leaf budget counting buffers kept from earlier
 leaves, and within 3/4 of physical memory.
 
+`--io-qos utility` or `--io-qos background` (off by default) lowers the
+scheduling class of the I/O helper threads: spill writers, the output writer
+and range prefetch. These threads mostly wait on the disks, so macOS can run
+them on efficiency cores. Their disk I/O priority stays normal, because a lower
+QoS class would otherwise also throttle their reads and writes. It is an energy
+experiment to compare against the default on the target machine.
+
 To reproduce the behavior before these defaults, add
 `--spill-writers 1 --no-reuse-leaf-buffers --no-async-output --cached-spills --cached-output`.
 
