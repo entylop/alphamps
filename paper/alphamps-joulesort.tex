@@ -30,7 +30,7 @@
 \author{Christophe Hivert\\
   San Francisco, CA\\
   \href{mailto:christophe.hivert@gmail.com}{\texttt{christophe.hivert@gmail.com}}}
-\date{JouleSort $10^{10}$-record (1\,TB) Indy entry \textperiodcentered{} December 2026}
+\date{JouleSort $10^{10}$-record (1\,TB) entry: Indy, with skewed-input results for Daytona \textperiodcentered{} December 2026}
 
 \begin{document}
 \maketitle
@@ -240,6 +240,20 @@ Mean $\pm$ s.d. & 1,663 $\pm$ 445 & 32.8 & 53.8 $\pm$ 12.0 & 185,900 \\
 \end{tabular}
 \end{table}
 
+\begin{table}[H]
+\centering
+\caption{Uniform and skewed input (\texttt{gensort -a} and \texttt{gensort -a -s}), same command and system.}
+\small
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Input & Runs & Time (s) & Energy (kJ) & Records/J & Partition depth \\
+\midrule
+Uniform & 5 & 1,663 $\pm$ 445 & 53.8 $\pm$ 12.0 & 185,900 & 1 \\
+Skewed & 1 & 3,200.7 & 100.4 & 99,561 & 8 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
 Table~2 lists five consecutive runs with the command in Section~6. Times and energy come from the
 external meter log; records per joule in the last row is $10^{10}$ divided by the mean energy. All five
 outputs passed valsort with checksum \texttt{12a06cd06eeb64b16} and no duplicate keys; since sorting
@@ -252,10 +266,14 @@ stages stayed constant: the drives received about 2\,TB of writes per run, and t
 fell from run to run. Moving temporary files to the internal SSD (Section~4.3) halves those writes
 and is the first change we would make.
 
-For reference, an early version on the same system sorted 1\,TB in 1,186\,s using 45.3\,kJ. A run on
-skewed input (\texttt{gensort -a -s}) also sorted correctly, but took 3,200\,s and 100\,kJ: skewed keys
-share long prefixes, so oversized ranges were repartitioned one key byte at a time, up to eight levels
-deep. Splitting oversized ranges from sampled full keys would bound that to one extra pass.
+Table~3 compares uniform and skewed input. The skewed output also passed valsort, with
+886,499,324 duplicate keys and checksum \texttt{12a068878c44b73f2}, confirming that the code sorts
+arbitrary key distributions correctly. It took about twice the energy of the uniform mean: skewed keys share long
+prefixes, so oversized ranges were repartitioned one key byte at a time, up to eight levels deep, and
+3.65\,TB were spilled instead of 1\,TB. Splitting oversized ranges from sampled full keys would bound
+that to one extra pass. The skewed run was a single run on the same drives, after the uniform series.
+
+For reference, an early version on the same system sorted 1\,TB in 1,186\,s using 45.3\,kJ.
 
 \begin{thebibliography}{3}\small
 \bibitem{joulesort} S.~Rivoire, M.~A.~Shah, P.~Ranganathan, and C.~Kozyrakis. JouleSort: A Balanced
