@@ -30,7 +30,7 @@
 \author{Christophe Hivert\\
   San Francisco, CA\\
   \href{mailto:christophe.hivert@gmail.com}{\texttt{christophe.hivert@gmail.com}}}
-\date{JouleSort $10^{10}$-record (1\,TB) entry \textperiodcentered{} December 2026}
+\date{JouleSort $10^{10}$-record (1\,TB) Indy entry \textperiodcentered{} December 2026}
 
 \begin{document}
 \maketitle
@@ -67,7 +67,7 @@ Component & Configuration \\
 \midrule
 Computer & Apple M6 Mac \fillin{model, cores}, 24\,GB memory \\
 Input and output & Three external 2\,TB drives \fillin{model}, striped into one 6\,TB volume \\
-Temporary files & Internal SSD (about 2\,TB free) \\
+Temporary files & On the striped volume, beside the output \\
 Operating system & macOS \fillin{version} \\
 Software & alphamps, C++20, clang -O3, single process \\
 Power meter & \fillin{model}, wall power, sampled once per second, logged by a separate Raspberry Pi \\
@@ -77,8 +77,8 @@ Power meter & \fillin{model}, wall power, sampled once per second, logged by a s
 
 \section{Algorithm}
 \subsection{Overview}
-The first pass reads the input once and writes each record to one of 192 range files on the internal
-SSD. Every key in range $r$ is smaller than every key in range $r+1$, and each range fits in memory.
+The first pass reads the input once and writes each record to one of 192 range files on the striped
+volume. Every key in range $r$ is smaller than every key in range $r+1$, and each range fits in memory.
 The second pass reads the ranges in order, sorts each one, and appends it to the output
 (Figure~\ref{fig:passes}). A range that exceeds the memory budget, for example under skewed keys, is
 partitioned again on the next key byte.
@@ -106,7 +106,7 @@ return rank * ranges / (95 * 95);
   \node[io] (in) at (0,0) {\textbf{Input}\\[-1pt]\textit{\footnotesize 1\,TB, striped volume}};
   \node[stage,right=6mm of in] (cl) {\textbf{Classify}\\[-1pt]\textit{\footnotesize histogram + scatter}};
   \node[stage,right=6mm of cl] (dr) {\textbf{Drain}\\[-1pt]\textit{\footnotesize 4 spill writers}};
-  \node[io,right=6mm of dr] (rf) {\textbf{192 range files}\\[-1pt]\textit{\footnotesize internal SSD}};
+  \node[io,right=6mm of dr] (rf) {\textbf{192 range files}\\[-1pt]\textit{\footnotesize striped volume}};
   \draw[->] (in) -- (cl); \draw[->] (cl) -- (dr); \draw[->] (dr) -- (rf);
   \node[anchor=west,font=\small\bfseries] at (-1.4,-1.35) {Pass 2: sort each range in key order};
   \begin{scope}[yshift=-2.5cm, stage/.append style={minimum width=22mm}]
@@ -126,7 +126,7 @@ return rank * ranges / (95 * 95);
 Input is read in 16\,MiB blocks. While block $n+1$ is classified, by counting records per range on all
 cores and scattering them into contiguous groups, block $n$ is drained into per-range buffers of about
 1.2\,MB. Four writer threads flush full buffers, each owning the ranges congruent to its index modulo
-four, so the SSD always has several writes outstanding and no locks are needed.
+four, so the drives always have several writes outstanding and no locks are needed.
 
 \subsection{Sorting a range}
 Each record is represented by a 16-byte entry: the first eight key bytes as a big-endian integer, the
@@ -185,15 +185,15 @@ faults from the second pass. The gather and the radix scatter are bound by memor
 computation, so they benefit directly from the high bandwidth of the unified memory.
 
 \subsection{Storage}
-Apple silicon Macs attach their internal SSD to a storage controller inside the chip, separate from
-the Thunderbolt or USB path used by the external drives. alphamps places the temporary files there
-(\texttt{--temp-dir}), so
-each pass splits its traffic across two independent paths: the first pass reads the external volume
-and writes the internal SSD, and the second pass does the reverse. Each device therefore streams
-mostly in one direction per pass. macOS also provides two file controls the sort relies on:
-\texttt{F\_NOCACHE} for uncached transfers, and \texttt{F\_FULLFSYNC}, needed because a plain
-\texttt{fsync} on macOS does not force the drive to flush its write cache. Both are described in the
-next section.
+In the measured runs, input, temporary files and output all live on one volume striped across three
+external drives, so that volume carries every read and write: about 2\,TB of reads and 2\,TB of writes
+per 1\,TB sort. Apple silicon Macs also attach an internal SSD to a storage controller inside the chip,
+separate from the Thunderbolt or USB path of the external drives. Placing the temporary files there
+would let each pass read one device and write the other; the implementation supports this
+(\texttt{-{}-temp-dir}) but it was not used in the runs reported here. macOS also provides two file
+controls the sort relies on: \texttt{F\_NOCACHE} for uncached transfers, and \texttt{F\_FULLFSYNC},
+needed because a plain \texttt{fsync} on macOS does not force the drive to flush its write cache. Both
+are described in the next section.
 
 \section{I/O Efficiency}
 A 1\,TB sort cannot benefit from the file cache, so spill and output files are opened with macOS
@@ -207,16 +207,16 @@ name, so an interrupted run never leaves a partial output file.
 \section{Measurement}
 Following the benchmark rules~\cite{sortbenchmark}, the result is the average of five consecutive
 runs, with its standard deviation. The meter samples wall power once per second for the whole system,
-including the external drives. A separate computer starts each run, times it externally and records
-the power log. Energy is average power during the run multiplied by elapsed time. Output order, record
+including the external drives. A Raspberry Pi starts each run over ssh, times it externally and records
+the power log; the output is deleted and the system rests for 60\,s between runs. Energy is average power during the run multiplied by elapsed time. Output order, record
 count and checksum are verified with valsort, which also reports the duplicate-key count.
 gensort and valsort 1.5 assume Linux; we built them for macOS with four small portability changes:
 no \texttt{O\_DIRECT}, the XSI form of \texttt{strerror\_r}, anonymous memory mappings instead of
 mapping \texttt{/dev/zero}, and no \texttt{librt}. They do not change the generated data.
 \begin{lstlisting}
 gensort -a 10000000000 in
-intsort joulesort --memory-mib 12288 --ranges 192 --block-mib 16 \
-        --spill-buffer-mib 192 --temp-dir /tmp --full-sync in out
+caffeinate -i intsort joulesort --memory-mib 12288 --ranges 192 \
+        --block-mib 16 --spill-buffer-mib 192 --full-sync in out
 valsort out
 \end{lstlisting}
 
@@ -229,31 +229,33 @@ valsort out
 \toprule
 Run & Time (s) & Avg.\ power (W) & Energy (kJ) & Records/J \\
 \midrule
-1 & & & & \\
-2 & & & & \\
-3 & & & & \\
-4 & & & & \\
-5 & & & & \\
+1 & 994.6 & 37.0 & 36.8 & 271,970 \\
+2 & 1,463.1 & 32.3 & 47.3 & 211,592 \\
+3 & 1,762.0 & 31.5 & 55.6 & 179,907 \\
+4 & 2,055.9 & 31.7 & 65.1 & 153,642 \\
+5 & 2,040.8 & 31.5 & 64.3 & 155,615 \\
 \midrule
-Mean $\pm$ s.d. & & & & \\
+Mean $\pm$ s.d. & 1,663 $\pm$ 445 & 32.8 & 53.8 $\pm$ 12.0 & 185,900 \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-\textbf{Preliminary runs.} An early version on the same system sorted 1\,TB in 1,186\,s using
-45.3\,kJ, or about 221,000 records per joule. The changes described in Sections 3.3 to 3.5 target the
-time it spent waiting on single-threaded spill writes, unoverlapped range I/O and under-parallelized
-range sorting.
+Table~2 lists five consecutive runs with the command in Section~6. Times and energy come from the
+external meter log; records per joule in the last row is $10^{10}$ divided by the mean energy. All five
+outputs passed valsort with checksum \texttt{12a06cd06eeb64b16} and no duplicate keys; since sorting
+only permutes records, this is also the input checksum.
 
-A later series of five consecutive runs of the current algorithm wrote its temporary files to the
-external volume rather than the internal SSD. The first run took 993\,s and 36.8\,kJ (about 272,000
-records per joule), with range sorting down from
-243\,s to 169\,s and reads almost fully hidden by prefetch. The external drives then had to absorb two
-terabytes of writes per run, and their write throughput fell steadily: the partition pass grew from
-513\,s to about 1,000\,s and the output writes from 311\,s to about 880\,s, while the CPU-bound stages
-stayed constant. The last two runs took about 2,050\,s and 65\,kJ each. All five outputs passed
-valsort with the same checksum. This led to the run command in Section~6, which keeps temporary files on the internal SSD.
-\fillin{Skewed-input result, input and output checksums, and duplicate count.}
+The spread across runs comes from the external drives. The first run took 993\,s of sorting time, with
+range sorting at 169\,s and reads almost fully hidden by prefetch. Over the series, the partition pass
+grew from 513\,s to about 1,000\,s and the output writes from 311\,s to about 880\,s, while the CPU-bound
+stages stayed constant: the drives received about 2\,TB of writes per run, and their write throughput
+fell from run to run. Moving temporary files to the internal SSD (Section~4.3) halves those writes
+and is the first change we would make.
+
+For reference, an early version on the same system sorted 1\,TB in 1,186\,s using 45.3\,kJ. A run on
+skewed input (\texttt{gensort -a -s}) also sorted correctly, but took 3,200\,s and 100\,kJ: skewed keys
+share long prefixes, so oversized ranges were repartitioned one key byte at a time, up to eight levels
+deep. Splitting oversized ranges from sampled full keys would bound that to one extra pass.
 
 \begin{thebibliography}{3}\small
 \bibitem{joulesort} S.~Rivoire, M.~A.~Shah, P.~Ranganathan, and C.~Kozyrakis. JouleSort: A Balanced
