@@ -25,6 +25,9 @@ struct Tuning {
     bool uncached_output = false;
     bool full_sync = false;
     bool consume_input = false;     // Indy only: free input space as it is partitioned.
+    // Directory for spill files. Empty means beside the output. Put it on a
+    // different device from the input and output to split the I/O.
+    std::string temp_dir;
     bool stats = false;
 };
 uint64_t sort_file(const std::string& input, const std::string& output,

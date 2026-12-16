@@ -46,6 +46,7 @@ void usage() {
         "  --no-reuse-leaf-buffers  Allocate leaf arrays per leaf (also disables prefetch)\n"
         "  --no-prefetch-leaves   Do not read the next leaf while sorting this one\n"
         "  --no-async-output      Write sorted blocks from the sorting thread\n"
+        "  --temp-dir DIR         Write spill files in DIR (default: beside the output)\n"
         "  --io-qos CLASS         Scheduling class for I/O helper threads on macOS:\n"
         "                         default, utility or background (default: default)\n"
         "  --uncached-input       Request macOS F_NOCACHE on the source file\n"
@@ -94,6 +95,11 @@ Options parse(int argc, char** argv) {
             if (flag == "--uncached-output") { o.tuning.uncached_output = true; continue; }
             if (flag == "--full-sync") { o.tuning.full_sync = true; continue; }
             if (flag == "--consume-input") { o.tuning.consume_input = true; continue; }
+            if (flag == "--temp-dir") {
+                if (i + 1 >= argc) throw std::runtime_error("--temp-dir needs a directory");
+                o.tuning.temp_dir = argv[++i];
+                continue;
+            }
             if (flag == "--stats") { o.tuning.stats = true; continue; }
             if (flag == "--reuse-leaf-buffers") { o.tuning.reuse_leaf_buffers = true; continue; }
             if (flag == "--prefetch-leaves") { o.tuning.prefetch_leaves = true; continue; }

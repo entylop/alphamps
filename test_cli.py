@@ -173,6 +173,27 @@ with tempfile.TemporaryDirectory() as directory:
         assert (int(fields["wide_leaves"]) > 0) == wide
         output.unlink()
 
+    # --temp-dir puts spill files elsewhere (on another filesystem when /dev/shm
+    # exists) and removes them afterwards; the output is unchanged.
+    spill_dirs = [root / "spills"]
+    if pathlib.Path("/dev/shm").is_dir():
+        spill_dirs.append(pathlib.Path(tempfile.mkdtemp(dir="/dev/shm")))
+    for spill_dir in spill_dirs:
+        spill_dir.mkdir(exist_ok=True)
+        result = run("joulesort", "--threads", 2, "--memory-mib", 1, "--block-mib", 1,
+                     "--spill-buffer-mib", 1, "--stats", "--temp-dir", spill_dir, source, output)
+        fields = dict(token.split("=", 1) for token in result.stderr.decode().split() if "=" in token)
+        assert output.read_bytes() == expected
+        assert int(fields["spill_bytes"]) > 0
+        assert not any(spill_dir.iterdir())
+        assert not any(p.name.startswith(".joulesort.") for p in output.parent.iterdir())
+        output.unlink()
+        if spill_dir != root / "spills":
+            spill_dir.rmdir()
+    failed = subprocess.run([binary, "joulesort", "--temp-dir", str(root / "missing"), str(source), str(output)],
+                            capture_output=True)
+    assert failed.returncode != 0 and b"missing" in failed.stderr and not output.exists()
+
     # --consume-input frees the input while spilling and leaves it empty.
     consumed = root / "consumed"
     consumed.write_bytes(raw)
