@@ -354,6 +354,13 @@ worker busy. `--stats` reports `leaves`, `wide_leaves` and `prefetched_leaves`.
 Prefetch also stays within the leaf budget counting buffers kept from earlier
 leaves, and within 3/4 of physical memory.
 
+`--temp-dir DIR` writes the spill files in `DIR` instead of beside the output.
+Put it on a different device from the input and output: then the partition pass
+reads one device and writes the other, and the second pass does the reverse,
+instead of one device carrying every read and write. The output's own temporary
+file stays beside the output so it can be published atomically. `DIR` needs free
+space equal to the input size.
+
 `--io-qos utility` or `--io-qos background` (off by default) lowers the
 scheduling class of the I/O helper threads: spill writers, the output writer
 and range prefetch. These threads mostly wait on the disks, so macOS can run

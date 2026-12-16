@@ -184,9 +184,9 @@ public:
 class Scratch {
     Path path_;
 public:
-    explicit Scratch(const Path& output) {
-        auto name = (output.parent_path() / ".joulesort.XXXXXX").string();
-        if (!mkdtemp(name.data())) io_error("create scratch directory beside output");
+    explicit Scratch(const Path& directory) {
+        auto name = (directory / ".joulesort.XXXXXX").string();
+        if (!mkdtemp(name.data())) io_error(("create scratch directory in " + directory.string()).c_str());
         path_ = std::move(name);
     }
     ~Scratch() {
@@ -977,12 +977,25 @@ uint64_t sort_file(const std::string& input_path, const std::string& output_path
     if (!S_ISREG(info.st_mode) || info.st_size < 0 || info.st_size % sizeof(Record))
         throw std::runtime_error("input must be a regular file of complete 100-byte records");
     const uint64_t count = info.st_size / sizeof(Record);
-    const Scratch scratch(output_path);
+    // The output's temporary file stays beside the output so it can be published
+    // with link(). Spill files go to --temp-dir when given.
+    const Path output_dir = Path(output_path).parent_path();
+    const Scratch scratch(output_dir);
+    std::optional<Scratch> spill_scratch;
+    if (!tuning.temp_dir.empty()) {
+        spill_scratch.emplace(Path(tuning.temp_dir));
+        struct stat spill_info{}, output_info{};
+        if (stat((*spill_scratch / ".").c_str(), &spill_info) < 0) io_error("stat temporary directory");
+        if (stat((scratch / ".").c_str(), &output_info) < 0) io_error("stat output directory");
+        if (spill_info.st_dev == output_info.st_dev) spill_scratch.reset();
+        else check_space(*spill_scratch / ".", info.st_size);
+    }
+    const Scratch& spills = spill_scratch ? *spill_scratch : scratch;
     uint64_t required = info.st_size;
     if (tuning.consume_input) {
         struct stat scratch_info{};
-        if (stat((scratch / ".").c_str(), &scratch_info) < 0) io_error("stat scratch directory");
-        if (scratch_info.st_dev == info.st_dev) {
+        if (stat((spills / ".").c_str(), &scratch_info) < 0) io_error("stat scratch directory");
+        if (!spill_scratch && scratch_info.st_dev == info.st_dev) {
             // Spills replace freed input, and leaves free spills as output grows.
             // Unfreed input never exceeds one punch interval plus a block.
             const uint64_t block = block_records_for(tuning.block_mib) * sizeof(Record);
@@ -993,7 +1006,7 @@ uint64_t sort_file(const std::string& input_path, const std::string& output_path
     const auto temporary = scratch / "output";
     File output(open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600));
     output.configure_cache(tuning.uncached_output);
-    Sorter sorter(scratch, output, memory_bytes, workers, tuning);
+    Sorter sorter(spills, output, memory_bytes, workers, tuning);
     sorter.sort(input, count, 0);
     sorter.finish();
     const auto sync_start = Clock::now();

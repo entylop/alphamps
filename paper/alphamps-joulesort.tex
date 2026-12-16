@@ -186,7 +186,8 @@ computation, so they benefit directly from the high bandwidth of the unified mem
 
 \subsection{Storage}
 Apple silicon Macs attach their internal SSD to a storage controller inside the chip, separate from
-the Thunderbolt or USB path used by the external drives. alphamps places the temporary files there, so
+the Thunderbolt or USB path used by the external drives. alphamps places the temporary files there
+(\texttt{--temp-dir}), so
 each pass splits its traffic across two independent paths: the first pass reads the external volume
 and writes the internal SSD, and the second pass does the reverse. Each device therefore streams
 mostly in one direction per pass. macOS also provides two file controls the sort relies on:
@@ -215,7 +216,7 @@ mapping \texttt{/dev/zero}, and no \texttt{librt}. They do not change the genera
 \begin{lstlisting}
 gensort -a 10000000000 in
 intsort joulesort --memory-mib 12288 --ranges 192 --block-mib 16 \
-        --spill-buffer-mib 192 --full-sync in out
+        --spill-buffer-mib 192 --temp-dir /tmp --full-sync in out
 valsort out
 \end{lstlisting}
 
