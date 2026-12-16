@@ -240,10 +240,20 @@ Mean $\pm$ s.d. & & & & \\
 \end{tabular}
 \end{table}
 
-A preliminary run of an earlier version on the same system sorted 1\,TB in 1,186\,s using 45.3\,kJ,
-or about 221,000 records per joule. The changes described in Sections 3.3 to 3.5 target the time that
-run spent waiting on single-threaded spill writes, unoverlapped range I/O and under-parallelized range
-sorting. \fillin{Skewed-input result, input and output checksums, and duplicate count.}
+\textbf{Preliminary runs.} An early version on the same system sorted 1\,TB in 1,186\,s using
+45.3\,kJ, or about 221,000 records per joule. The changes described in Sections 3.3 to 3.5 target the
+time it spent waiting on single-threaded spill writes, unoverlapped range I/O and under-parallelized
+range sorting.
+
+A later series of five consecutive runs of the current algorithm wrote its temporary files to the
+external volume rather than the internal SSD. The first run took 993\,s and 36.8\,kJ (about 272,000
+records per joule), with range sorting down from
+243\,s to 169\,s and reads almost fully hidden by prefetch. The external drives then had to absorb two
+terabytes of writes per run, and their write throughput fell steadily: the partition pass grew from
+513\,s to about 1,000\,s and the output writes from 311\,s to about 880\,s, while the CPU-bound stages
+stayed constant. The last two runs took about 2,050\,s and 65\,kJ each. All five outputs passed
+valsort with the same checksum. This led to the run command in Section~6, which keeps temporary files on the internal SSD.
+\fillin{Skewed-input result, input and output checksums, and duplicate count.}
 
 \begin{thebibliography}{3}\small
 \bibitem{joulesort} S.~Rivoire, M.~A.~Shah, P.~Ranganathan, and C.~Kozyrakis. JouleSort: A Balanced
